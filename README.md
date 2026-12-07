@@ -1,0 +1,235 @@
+# Dubbing Video — Persian University Lecture Dubbing Pipeline
+
+> **Language / زبان:** [English](#english) | [فارسی](#persian)
+
+---
+
+<a id="english"></a>
+
+## English
+
+A clean, resumable pipeline for dubbing **long university lecture videos** into **natural, academic Persian** using **Gemini 4 Live** (`gemini-4-live`, default) over WebSockets, or an optional two-stage **Gemini 4 + Gemini 3.8 TTS** (`--mode tts`) workflow.
+
+### Why this pipeline (instead of word-by-word or Live Translate)?
+
+University lectures are packed with equations, slides, diagrams, and domain terminology where literal word-by-word translation breaks down. This pipeline:
+
+1. **Chunks long videos at natural pauses** — Uses `ffmpeg silencedetect` to split multi-hour lectures into ~5-minute chunks and 6–20s pedagogical speech spans so sessions never hit limits or drift out of sync.
+2. **Sees slides/whiteboards + hears the lecturer** — Sends slide/board JPEG frames alongside 16 kHz PCM audio to `gemini-4-live` (or full chunk clips to `gemini-4-hydrogen` in `--mode tts`), adapting whole concepts into **fluent Iranian academic Persian** (*فارسی علمی و روان دانشگاهی*) and keeping standard English technical terms natural.
+3. **Maintains lecture-wide continuity** — Passes rolling context summaries across chunks (plus an evolving terminology glossary in `--mode tts`).
+4. **Fits Persian audio to the video timeline** — Aligns segments with breathing room, applies gentle pitch-preserving `atempo` adjustment (capped at `1.28x`), and automatically condenses overly long segments instead of rushing speech.
+5. **Resumes from disk cache** — Checkpoints chunk plans, transcripts, and WAV clips inside `--workdir`, so interrupted runs pick up right where they left off.
+6. **Generates study extras** — Produces Persian subtitles (`.fa.srt`, also embedded as a soft subtitle track) and bilingual lecture notes (`.notes.md`) alongside the lossless-video `.fa.mp4` (`-c:v copy`).
+
+### Requirements
+
+- **Python** 3.12+
+- **`ffmpeg`** and **`ffprobe`** available on `PATH`
+- A **`GEMINI_API_KEY`** (set via environment variable or `.env`)
+
+### Installation
+
+#### Using `pip` (standard `venv`)
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e .
+```
+
+*(Without editable install: `pip install -r requirements.txt` and run via `PYTHONPATH=src python -m dubbing_video ...`.)*
+
+#### Using `uv`
+
+```bash
+uv sync
+```
+
+### Quick Start
+
+```bash
+export GEMINI_API_KEY="your-api-key"
+
+# 1. Preview silence-aligned chunks without calling Gemini
+dubbing-video lecture.mp4 --dry-run-plan
+
+# 2. Dub a lecture using Gemini 4 Live (default)
+dubbing-video lecture.mp4 --topic "Signals and Systems"
+
+# 3. Deeper reasoning for math/code-heavy lectures + faint original audio
+dubbing-video lecture.mp4 \
+  -o lecture_fa.mp4 \
+  --topic "Linear Algebra" \
+  --thinking-level LOW \
+  --original-volume 0.06 \
+  --voice Charon
+```
+
+#### Two-Stage TTS Mode (`--mode tts`)
+
+Uses `gemini-4-hydrogen` (video+audio script adaptation) + `gemini-3.8-flash-tts` (studio Persian TTS), including support for custom voice design:
+
+```bash
+dubbing-video lecture.mp4 \
+  --mode tts \
+  --topic "Operating Systems" \
+  --video-resolution high \
+  --design-voice "Warm, articulate Iranian university professor in his 40s, clear baritone"
+```
+
+### Key CLI Options
+
+| Flag | Default | Description |
+|---|---|---|
+| `--mode` | `live` | `live` (`gemini-4-live` WebSockets) or `tts` (`gemini-4-hydrogen` + `gemini-3.8-flash-tts`) |
+| `--live-model` | `gemini-4-live` | Live API model (`gemini-4-live`, `gemini-3.8-live`, etc.) |
+| `--thinking-level` | `MINIMAL` | Reasoning depth in Live mode (`MINIMAL`, `LOW`, `MEDIUM`, `HIGH`) |
+| `--no-video-frames` | `false` | Send audio only (skip slide JPEG frames) in Live mode |
+| `--topic` | `""` | Course/subject hint to anchor academic Persian terminology |
+| `--voice` | `Charon` | Prebuilt voice name or custom `voice_*` ID (`--list-voices` to browse) |
+| `--chunk-minutes` | `5.0` | Target chunk size in minutes for long videos |
+| `--original-volume` | `0.0` | Original lecturer audio mix level (`0.0` = muted, e.g. `0.06` = faint ambient) |
+| `--max-speedup` | `1.28` | Max gentle `atempo` speedup before condensing overflowing segments |
+| `--workdir` | `.dub_work_<name>` | Cache directory for resumable execution |
+| `--dry-run-plan` | `false` | Probe video and print chunk plan without making API calls |
+
+### Outputs
+
+For `lecture.mp4`:
+- `lecture.fa.mp4` — Original full-resolution video (`-c:v copy`) with Persian dubbed audio and embedded Persian soft subtitles
+- `lecture.fa.srt` — Persian SRT subtitle file
+- `lecture.notes.md` — Bilingual lecture script, section summaries, and glossary
+- `.dub_work_lecture/` — Cached intermediate chunks, metadata, and WAV clips for resume
+
+### Running Tests
+
+```bash
+pip install pytest
+pytest -v
+```
+
+---
+
+<a id="persian"></a>
+
+<div dir="rtl" align="right">
+
+## فارسی (Persian)
+
+یک پایپ‌لاین ساده، ماژولار و **قابل ادامه (Resumable)** برای **دوبله ویدیوهای طولانی کلاس‌ها و دروس دانشگاهی** به **فارسی علمی و روان** با استفاده از مدل **Gemini 4 Live** (`gemini-4-live` به‌صورت پیش‌فرض) از طریق WebSocket، یا حالت دومرحله‌ای **Gemini 4 + Gemini 3.8 TTS** (`--mode tts`).
+
+### چرا این پایپ‌لاین (به جای ترجمه کلمه‌به‌کلمه یا Live Translate)؟
+
+در تدریس‌های دانشگاهی پر از فرمول، اسلاید، نمودار و اصطلاحات تخصصی، ترجمه تحت‌اللفظی و کلمه‌به‌کلمه مفهوم را خراب می‌کند. این ابزار:
+
+1. **تقسیم هوشمند ویدیوهای طولانی در مکث‌های طبیعی** — با استفاده از `ffmpeg silencedetect`، ویدیوهای چندساعته را به بخش‌های حدوداً ۵ دقیقه‌ای و بازه‌های گفتاری ۶ تا ۲۰ ثانیه‌ای می‌شکند تا همگام‌سازی صدا و تصویر حفظ شود.
+2. **دیدن اسلایدها و تخته هم‌زمان با شنیدن صدای استاد** — فریم‌های JPEG اسلایدها و تخته را همراه با صدای ۱۶ کیلوهرتزی به `gemini-4-live` می‌فرستد تا کل مفهوم به **فارسی علمی، روان و دانشگاهی** بازآفرینی شود و اصطلاحات رایج انگلیسی (مثل `Gradient Descent` یا `Pipeline`) به‌شکل طبیعی حفظ شوند.
+3. **حفظ پیوستگی در کل جلسه درس** — خلاصه متنی بخش‌های قبلی (و در حالت `tts` واژه‌نامه تخصصی درس) را بین بخش‌ها منتقل می‌کند تا اصطلاحات در طول ویدیو یکدست بمانند.
+4. **تنظیم دقیق زمان‌بندی بدون شتاب‌زدگی** — برای هر بخش پنجره زمانی طبیعی در نظر می‌گیرد، در صورت نیاز سرعت را بسیار ملایم و بدون تغییر تُن صدا تنظیم می‌کند (حداکثر `1.28x`) و اگر بخشی خیلی طولانی شد، آن را خودکار خلاصه‌تر بیان می‌کند.
+5. **ذخیره و قابلیت ادامه (Resume)** — تمام مراحل (تقسیم‌بندی، متن‌ها و فایل‌های صوتی) در `--workdir` ذخیره می‌شوند تا در صورت قطع اینترنت یا توقف، از همان نقطه ادامه یابد.
+6. **خروجی‌های کمک‌آموزشی** — علاوه‌بر ویدیوی دوبله‌شده با کیفیت اصلی تصویر (`-c:v copy`)، فایل زیرنویس فارسی (`.fa.srt`) و جزوه دوزبانه درس (`.notes.md`) را هم تولید می‌کند.
+
+### پیش‌نیازها
+
+- **Python 3.12** یا جدیدتر
+- نصب بودن **`ffmpeg`** و **`ffprobe`** در سیستم (`PATH`)
+- کلید API جمینای (**`GEMINI_API_KEY`**) در متغیر محیطی یا فایل `.env`
+
+### نصب
+
+#### نصب با `pip` (محیط مجازی استاندارد پایتون)
+
+</div>
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e .
+```
+
+<div dir="rtl" align="right">
+
+*(یا بدون نصب پکیج: `pip install -r requirements.txt` و اجرا با `PYTHONPATH=src python -m dubbing_video ...`)*
+
+#### نصب با `uv`
+
+</div>
+
+```bash
+uv sync
+```
+
+<div dir="rtl" align="right">
+
+### شروع سریع
+
+</div>
+
+```bash
+export GEMINI_API_KEY="your-api-key"
+
+# ۱. مشاهده زمان‌بندی بخش‌ها بدون فراخوانی API
+dubbing-video lecture.mp4 --dry-run-plan
+
+# ۲. دوبله ویدیوی درس با Gemini 4 Live (حالت پیش‌فرض)
+dubbing-video lecture.mp4 --topic "Signals and Systems"
+
+# ۳. با استدلال بیشتر برای مباحث ریاضی/کد و صدای خیلی ملایمِ استاد اصلی در پس‌زمینه
+dubbing-video lecture.mp4 \
+  -o lecture_fa.mp4 \
+  --topic "Linear Algebra" \
+  --thinking-level LOW \
+  --original-volume 0.06 \
+  --voice Charon
+```
+
+<div dir="rtl" align="right">
+
+#### حالت دومرحله‌ای TTS (`--mode tts`)
+
+در این حالت ابتدا `gemini-4-hydrogen` کل بخش را به‌صورت ساختاریافته به فارسی علمی تبدیل می‌کند و سپس `gemini-3.8-flash-tts` آن را با قابلیت طراحی صدای اختصاصی می‌خواند:
+
+</div>
+
+```bash
+dubbing-video lecture.mp4 \
+  --mode tts \
+  --topic "Operating Systems" \
+  --video-resolution high \
+  --design-voice "Warm, articulate Iranian university professor in his 40s, clear baritone"
+```
+
+<div dir="rtl" align="right">
+
+### گزینه‌های مهم خط فرمان
+
+| گزینه | پیش‌فرض | توضیح |
+|---|---|---|
+| `--mode` | `live` | انتخاب موتور دوبله: `live` (Gemini 4 Live) یا `tts` (دو مرحله‌ای با Gemini 3.8 TTS) |
+| `--live-model` | `gemini-4-live` | نام مدل در حالت `live` |
+| `--thinking-level` | `MINIMAL` | عمق استدلال مدل در حالت `live` (`MINIMAL`، `LOW`، `MEDIUM`، `HIGH`) |
+| `--no-video-frames` | `false` | ارسال فقط صدا بدون فریم‌های اسلاید در حالت `live` |
+| `--topic` | `""` | موضوع درس برای دقت بیشتر در اصطلاحات تخصصی |
+| `--voice` | `Charon` | نام صدای گوینده یا شناسه صدای سفارشی (مشاهده لیست با `--list-voices`) |
+| `--chunk-minutes` | `5.0` | طول تقریبی هر بخش برای ویدیوهای طولانی (برحسب دقیقه) |
+| `--original-volume` | `0.0` | میزان صدای اصلی استاد در پس‌زمینه (`0.0` = بی‌صدا، مثلاً `0.06` = بسیار ملایم) |
+| `--max-speedup` | `1.28` | حداکثر افزایش سرعت ملایم قبل از خلاصه‌سازی جملات طولانی |
+| `--workdir` | `.dub_work_<name>` | پوشه کش برای ادامه خودکار در صورت توقف |
+| `--dry-run-plan` | `false` | نمایش برنامه برش ویدیو بدون مصرف API |
+
+### فایل‌های خروجی
+
+برای فایل ورودی `lecture.mp4`:
+- `lecture.fa.mp4` — ویدیوی نهایی با کیفیت تصویر اصلی (بدون افت کیفیت) به همراه صدای فارسی و زیرنویس داخلی
+- `lecture.fa.srt` — فایل زیرنویس فارسی
+- `lecture.notes.md` — جزوه متنی شامل خلاصه بخش‌ها و متن کامل دوبله
+- `.dub_work_lecture/` — فایل‌های موقت کش‌شده برای ادامه سریع‌تر در اجراهای بعدی
+
+### اجرای تست‌ها
+
+</div>
+
+```bash
+pip install pytest
+pytest -v
+```
