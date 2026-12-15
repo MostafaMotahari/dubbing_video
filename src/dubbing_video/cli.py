@@ -10,7 +10,7 @@ from pathlib import Path
 from dubbing_video.config import DubbingConfig
 from dubbing_video.gemini_client import create_genai_client, list_available_voices
 from dubbing_video.media import detect_silences, plan_chunks, probe_video
-from dubbing_video.pipeline import run_dubbing_pipeline
+from dubbing_video.pipeline import discover_videos, run_batch_pipeline, run_dubbing_pipeline
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -21,13 +21,46 @@ def build_parser() -> argparse.ArgumentParser:
             "using Gemini 4 Live (default) or Gemini 4 + Gemini 3.8 TTS."
         ),
     )
-    parser.add_argument("input_video", nargs="?", type=Path, help="Path to the lecture video file.")
-    parser.add_argument("-o", "--output", type=Path, default=None, help="Output MP4 path.")
+    parser.add_argument(
+        "input_video",
+        nargs="?",
+        type=Path,
+        metavar="INPUT",
+        help="Path to a lecture video file or a directory of lecture videos.",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=None,
+        help="Output MP4 path (for a single video) or output directory (when INPUT is a directory).",
+    )
     parser.add_argument(
         "--workdir",
         type=Path,
         default=None,
         help="Working cache directory for resumable chunk/TTS artifacts.",
+    )
+    parser.add_argument(
+        "-r",
+        "--recursive",
+        action="store_true",
+        help="When INPUT is a directory, recursively discover videos in subdirectories.",
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="In directory mode, re-dub videos even if the output .fa.mp4 already exists.",
+    )
+    parser.add_argument(
+        "--stop-on-error",
+        action="store_true",
+        help="In directory mode, abort immediately if any video fails instead of continuing.",
+    )
+    parser.add_argument(
+        "--no-progress",
+        action="store_true",
+        help="Disable tqdm progress bars.",
     )
     parser.add_argument(
         "--mode",
@@ -164,23 +197,32 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.input_video is None:
-        parser.error("input_video is required unless --list-voices is passed.")
+        parser.error("INPUT (video file or directory) is required unless --list-voices is passed.")
 
     if args.dry_run_plan:
-        info = probe_video(args.input_video)
-        silences = detect_silences(args.input_video) if info.has_audio else []
-        chunks = plan_chunks(
-            duration_sec=info.duration_sec,
-            silences=silences,
-            target_sec=args.chunk_minutes * 60.0,
+        targets = (
+            discover_videos(args.input_video, recursive=args.recursive)
+            if args.input_video.is_dir()
+            else [args.input_video]
         )
-        print(
-            f"Video: {args.input_video} | {info.width}x{info.height} | "
-            f"{info.duration_sec:.1f}s | audio={info.has_audio}"
-        )
-        print(f"Detected {len(silences)} silence intervals -> Planned {len(chunks)} chunks:")
-        for i, (s, e) in enumerate(chunks, start=1):
-            print(f"  Chunk {i:02d}: {s:8.2f}s -> {e:8.2f}s ({e - s:.2f}s)")
+        if not targets:
+            print(f"No video files found in {args.input_video}")
+            return 1
+        for target in targets:
+            info = probe_video(target)
+            silences = detect_silences(target) if info.has_audio else []
+            chunks = plan_chunks(
+                duration_sec=info.duration_sec,
+                silences=silences,
+                target_sec=args.chunk_minutes * 60.0,
+            )
+            print(
+                f"Video: {target} | {info.width}x{info.height} | "
+                f"{info.duration_sec:.1f}s | audio={info.has_audio}"
+            )
+            print(f"Detected {len(silences)} silence intervals -> Planned {len(chunks)} chunks:")
+            for i, (s, e) in enumerate(chunks, start=1):
+                print(f"  Chunk {i:02d}: {s:8.2f}s -> {e:8.2f}s ({e - s:.2f}s)")
         return 0
 
     config = DubbingConfig(
@@ -208,7 +250,31 @@ def main(argv: list[str] | None = None) -> int:
         keep_remote_files=args.keep_remote_files,
     )
 
-    result = run_dubbing_pipeline(config)
+    show_progress = not args.no_progress
+
+    if args.input_video.is_dir():
+        batch = run_batch_pipeline(
+            input_dir=args.input_video,
+            base_config=config,
+            output_dir=args.output,
+            recursive=args.recursive,
+            overwrite=args.overwrite,
+            continue_on_error=not args.stop_on_error,
+            show_progress=show_progress,
+        )
+        print(
+            f"\nBatch complete ({batch.total_discovered} videos): "
+            f"succeeded={len(batch.succeeded)}, skipped={len(batch.skipped)}, failed={len(batch.failed)}"
+        )
+        for res in batch.succeeded:
+            print(f"  [OK]   {res.output_video}")
+        for path in batch.skipped:
+            print(f"  [SKIP] {path}")
+        for path, err in batch.failed:
+            print(f"  [FAIL] {path}: {err}")
+        return 1 if batch.failed else 0
+
+    result = run_dubbing_pipeline(config, show_progress=show_progress)
     print(f"\nDubbed video : {result.output_video}")
     if result.srt_path:
         print(f"Subtitles    : {result.srt_path}")

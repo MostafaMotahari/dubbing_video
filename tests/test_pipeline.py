@@ -8,10 +8,11 @@ import wave
 from pathlib import Path
 from types import SimpleNamespace
 
+from dubbing_video.cli import main as cli_main
 from dubbing_video.config import ChunkScript, DubSegment, DubbingConfig, GlossaryTerm
 from dubbing_video.gemini_client import sanitize_proxy_env
 from dubbing_video.media import TARGET_SAMPLE_RATE
-from dubbing_video.pipeline import run_dubbing_pipeline
+from dubbing_video.pipeline import discover_videos, run_batch_pipeline, run_dubbing_pipeline
 
 
 def _write_sine_wav(path: Path, duration_sec: float, freq_hz: float = 440.0) -> Path:
@@ -198,3 +199,150 @@ def test_live_mode_end_to_end_and_resume_cache(tmp_path: Path, monkeypatch):
     assert res2.output_video.exists()
     assert connect_calls["count"] == 1
     assert connect_calls["turns"] == 2
+
+
+def test_discover_videos_natural_order_and_exclusions(tmp_path: Path):
+    src_dir = tmp_path / "lectures"
+    src_dir.mkdir()
+    (src_dir / "lec10.mp4").write_bytes(b"x")
+    (src_dir / "lec2.mp4").write_bytes(b"x")
+    (src_dir / "lec1.mkv").write_bytes(b"x")
+    (src_dir / "lec1.fa.mp4").write_bytes(b"already dubbed")
+    (src_dir / "notes.txt").write_text("ignore", encoding="utf-8")
+    work_sub = src_dir / ".dub_work_lec1"
+    work_sub.mkdir()
+    (work_sub / "analysis.mp4").write_bytes(b"ignore")
+    nested = src_dir / "week2"
+    nested.mkdir()
+    (nested / "lec11.mp4").write_bytes(b"nested")
+
+    flat = discover_videos(src_dir, recursive=False)
+    assert [p.name for p in flat] == ["lec1.mkv", "lec2.mp4", "lec10.mp4"]
+
+    deep = discover_videos(src_dir, recursive=True)
+    assert [p.name for p in deep] == ["lec1.mkv", "lec2.mp4", "lec10.mp4", "lec11.mp4"]
+
+
+def test_batch_directory_pipeline_and_cli(tmp_path: Path, monkeypatch):
+    lectures_dir = tmp_path / "course"
+    lectures_dir.mkdir()
+    v1 = _make_synthetic_lecture(lectures_dir / "lec01.mp4", duration_sec=6.0)
+    v2 = _make_synthetic_lecture(lectures_dir / "lec02.mp4", duration_sec=6.0)
+    # Already dubbed file in same folder must be ignored by discovery
+    (lectures_dir / "lec00.fa.mp4").write_bytes(b"not a source")
+
+    wav_tmp = _write_sine_wav(tmp_path / "pcm_src.wav", duration_sec=1.5, freq_hz=440.0)
+    with wave.open(str(wav_tmp), "rb") as wf:
+        pcm_bytes = wf.readframes(wf.getnframes())
+
+    processed_order: list[str] = []
+
+    class FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def send_realtime_input(self, **kwargs):
+            return None
+
+        async def receive(self):
+            yield SimpleNamespace(
+                server_content=SimpleNamespace(
+                    model_turn=SimpleNamespace(
+                        parts=[SimpleNamespace(inline_data=SimpleNamespace(data=pcm_bytes))]
+                    ),
+                    input_transcription=SimpleNamespace(text="Lecture segment."),
+                    output_transcription=SimpleNamespace(text="توضیح بخش درس به فارسی."),
+                    turn_complete=True,
+                )
+            )
+
+    class FakeClient:
+        def __init__(self):
+            self.aio = SimpleNamespace(live=SimpleNamespace(connect=lambda **kw: FakeSession()))
+
+    monkeypatch.setattr("dubbing_video.gemini_live.create_genai_client", lambda api_key=None: FakeClient())
+
+    orig_run = run_dubbing_pipeline
+
+    def tracking_run(cfg, **kwargs):
+        processed_order.append(cfg.input_video.name)
+        return orig_run(cfg, **kwargs)
+
+    monkeypatch.setattr("dubbing_video.pipeline.run_dubbing_pipeline", tracking_run)
+
+    out_dir = tmp_path / "dubbed_out"
+    exit_code = cli_main([str(lectures_dir), "-o", str(out_dir), "--topic", "DSP"])
+    assert exit_code == 0
+    assert processed_order == ["lec01.mp4", "lec02.mp4"]
+    assert (out_dir / "lec01.fa.mp4").exists()
+    assert (out_dir / "lec02.fa.mp4").exists()
+    assert (out_dir / "lec01.fa.srt").exists()
+    assert (out_dir / "lec02.notes.md").exists()
+
+    # Re-running without --overwrite skips already dubbed videos
+    batch2 = run_batch_pipeline(
+        lectures_dir,
+        DubbingConfig(input_video=v1, mode="live"),
+        output_dir=out_dir,
+        show_progress=False,
+    )
+    assert len(batch2.succeeded) == 0
+    assert len(batch2.skipped) == 2
+    assert len(batch2.failed) == 0
+
+    # Dry-run plan works for directory input
+    assert cli_main([str(lectures_dir), "--dry-run-plan"]) == 0
+
+
+def test_batch_directory_continue_on_error(tmp_path: Path, monkeypatch):
+    lectures_dir = tmp_path / "mixed"
+    lectures_dir.mkdir()
+    (lectures_dir / "01_broken.mp4").write_bytes(b"not valid video")
+    _make_synthetic_lecture(lectures_dir / "02_valid.mp4", duration_sec=6.0)
+
+    wav_tmp = _write_sine_wav(tmp_path / "pcm_src.wav", duration_sec=1.5, freq_hz=440.0)
+    with wave.open(str(wav_tmp), "rb") as wf:
+        pcm_bytes = wf.readframes(wf.getnframes())
+
+    class FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def send_realtime_input(self, **kwargs):
+            return None
+
+        async def receive(self):
+            yield SimpleNamespace(
+                server_content=SimpleNamespace(
+                    model_turn=SimpleNamespace(
+                        parts=[SimpleNamespace(inline_data=SimpleNamespace(data=pcm_bytes))]
+                    ),
+                    input_transcription=SimpleNamespace(text="Valid clip."),
+                    output_transcription=SimpleNamespace(text="بخش معتبر."),
+                    turn_complete=True,
+                )
+            )
+
+    class FakeClient:
+        def __init__(self):
+            self.aio = SimpleNamespace(live=SimpleNamespace(connect=lambda **kw: FakeSession()))
+
+    monkeypatch.setattr("dubbing_video.gemini_live.create_genai_client", lambda api_key=None: FakeClient())
+
+    batch = run_batch_pipeline(
+        lectures_dir,
+        DubbingConfig(input_video=lectures_dir, mode="live"),
+        continue_on_error=True,
+        show_progress=False,
+    )
+    assert batch.total_discovered == 2
+    assert len(batch.failed) == 1
+    assert batch.failed[0][0].name == "01_broken.mp4"
+    assert len(batch.succeeded) == 1
+    assert batch.succeeded[0].output_video.name == "02_valid.fa.mp4"

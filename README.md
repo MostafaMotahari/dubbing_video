@@ -56,7 +56,13 @@ dubbing-video lecture.mp4 --dry-run-plan
 # 2. Dub a lecture using Gemini 4 Live (default)
 dubbing-video lecture.mp4 --topic "Signals and Systems"
 
-# 3. Deeper reasoning for math/code-heavy lectures + faint original audio
+# 3. Dub an entire folder of lectures one by one with progress bars
+dubbing-video ./lectures/ --topic "Signals and Systems"
+
+#    Or scan subdirectories and write outputs into a separate folder
+dubbing-video ./lectures/ -r -o ./dubbed_lectures/ --topic "Signals and Systems"
+
+# 4. Deeper reasoning for math/code-heavy lectures + faint original audio
 dubbing-video lecture.mp4 \
   -o lecture_fa.mp4 \
   --topic "Linear Algebra" \
@@ -91,7 +97,11 @@ dubbing-video lecture.mp4 \
 | `--original-volume` | `0.0` | Original lecturer audio mix level (`0.0` = muted, e.g. `0.06` = faint ambient) |
 | `--max-speedup` | `1.28` | Max gentle `atempo` speedup before condensing overflowing segments |
 | `--workdir` | `.dub_work_<name>` | Cache directory for resumable execution |
-| `--dry-run-plan` | `false` | Probe video and print chunk plan without making API calls |
+| `-r`, `--recursive` | `false` | Discover videos recursively when input is a directory |
+| `--overwrite` | `false` | Re-dub videos in directory mode even if `.fa.mp4` already exists |
+| `--stop-on-error` | `false` | Stop directory batch run immediately on first failure |
+| `--no-progress` | `false` | Disable `tqdm` progress bars |
+| `--dry-run-plan` | `false` | Probe video(s) and print chunk plan without making API calls |
 
 ### Outputs
 
@@ -174,7 +184,13 @@ dubbing-video lecture.mp4 --dry-run-plan
 # ۲. دوبله ویدیوی درس با Gemini 4 Live (حالت پیش‌فرض)
 dubbing-video lecture.mp4 --topic "Signals and Systems"
 
-# ۳. با استدلال بیشتر برای مباحث ریاضی/کد و صدای خیلی ملایمِ استاد اصلی در پس‌زمینه
+# ۳. دوبله تمام ویدیوهای یک پوشه یکی‌یکی به همراه نوار پیشرفت (Progress Bar)
+dubbing-video ./lectures/ --topic "Signals and Systems"
+
+#    یا پیمایش زیرپوشه‌ها و ذخیره خروجی‌ها در یک پوشه جداگانه
+dubbing-video ./lectures/ -r -o ./dubbed_lectures/ --topic "Signals and Systems"
+
+# ۴. با استدلال بیشتر برای مباحث ریاضی/کد و صدای خیلی ملایمِ استاد اصلی در پس‌زمینه
 dubbing-video lecture.mp4 \
   -o lecture_fa.mp4 \
   --topic "Linear Algebra" \
@@ -215,7 +231,11 @@ dubbing-video lecture.mp4 \
 | `--original-volume` | `0.0` | میزان صدای اصلی استاد در پس‌زمینه (`0.0` = بی‌صدا، مثلاً `0.06` = بسیار ملایم) |
 | `--max-speedup` | `1.28` | حداکثر افزایش سرعت ملایم قبل از خلاصه‌سازی جملات طولانی |
 | `--workdir` | `.dub_work_<name>` | پوشه کش برای ادامه خودکار در صورت توقف |
-| `--dry-run-plan` | `false` | نمایش برنامه برش ویدیو بدون مصرف API |
+| `-r`, `--recursive` | `false` | جستجوی بازگشتی در زیرپوشه‌ها هنگام دادن مسیر پوشه |
+| `--overwrite` | `false` | دوبله مجدد ویدیوها در حالت پوشه‌ای حتی اگر `.fa.mp4` موجود باشد |
+| `--stop-on-error` | `false` | توقف فوری اجرای پوشه‌ای در صورت بروز خطا در یکی از ویدیوها |
+| `--no-progress` | `false` | غیرفعال کردن نوار پیشرفت `tqdm` |
+| `--dry-run-plan` | `false` | نمایش برنامه برش ویدیو(ها) بدون مصرف API |
 
 ### فایل‌های خروجی
 
