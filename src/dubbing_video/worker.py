@@ -11,10 +11,17 @@ import sqlite3
 import subprocess
 import sys
 import time
+from http.client import HTTPException
 from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from dubbing_video.config import DubbingConfig
-from dubbing_video.jobs import FILES, VIDEO_ID, data_directory, database, initialize, output_directory, video_directory
+from dubbing_video.jobs import (
+    FILES, VIDEO_ID, data_directory, database, direct_title, initialize, is_youtube_url,
+    output_directory, source_url, video_directory,
+)
+from dubbing_video.media import probe_video
 from dubbing_video.pipeline import run_dubbing_pipeline
 
 log = logging.getLogger(__name__)
@@ -38,6 +45,9 @@ def yt_dlp(*args: str) -> dict:
 
 
 def list_videos(url: str) -> tuple[str, list[tuple[str, str]]]:
+    if not is_youtube_url(url):
+        title = direct_title(url)
+        return title, [("", title)]
     if "/watch?" in url:
         video_id = url.rsplit("=", 1)[1]
         return video_id, [(video_id, video_id)]
@@ -66,6 +76,67 @@ def download(video_id: str, directory: Path) -> str:
     return info.get("title") or video_id
 
 
+class HTTPVideoRedirect(HTTPRedirectHandler):
+    """Allow download redirects to HTTP and HTTPS destinations."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        try:
+            source_url(newurl)
+        except ValueError:
+            raise SourceError("The download redirected to an invalid HTTP(S) URL.") from None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def download_direct(url: str, directory: Path) -> str:
+    """Stream a direct video file to disk and prepare an MP4 for the existing pipeline."""
+    incoming = directory / "incoming"
+    incoming.mkdir(exist_ok=True)
+    downloaded = incoming / "source.download"
+    opener = build_opener(HTTPVideoRedirect())
+    request = Request(url, headers={"User-Agent": "DubbingStudio/1.0", "Accept-Encoding": "identity"})
+    try:
+        with opener.open(request, timeout=60) as response:
+            if response.status != 200:
+                raise SourceError(f"Download returned HTTP {response.status} instead of a complete file.")
+            title = direct_title(response.url, response.headers.get_filename())
+            with downloaded.open("wb") as out:
+                shutil.copyfileobj(response, out, length=1024 * 1024)
+            length = response.headers.get("Content-Length")
+            if length is not None and downloaded.stat().st_size != int(length):
+                raise SourceError("The video download was incomplete. Retry the job.")
+    except HTTPError as exc:
+        raise SourceError(f"Video download failed with HTTP {exc.code}.") from None
+    except (URLError, HTTPException, ConnectionError, TimeoutError, ValueError):
+        raise SourceError("Could not download the video from this link. Check the link and retry.") from None
+
+    # Restrict input to self-contained media containers, and keep the video stream
+    # lossless where MP4 supports its codec. Playlist and external media references
+    # are inappropriate for a direct file download.
+    normalized = incoming / "source.mp4"
+    command = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-protocol_whitelist", "file,pipe",
+        "-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpeg,mpegts,flv,asf,ogg,rm,ivf,wtv,mxf,nut",
+        "-i", str(downloaded), "-map", "0:V:0", "-map", "0:a:0?",
+    ]
+    remux = subprocess.run([*command, "-c", "copy", str(normalized)], capture_output=True, text=True)
+    if remux.returncode:
+        transcode = subprocess.run([
+            *command, "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:a", "aac", str(normalized),
+        ], capture_output=True, text=True)
+        if transcode.returncode:
+            log.warning("Direct video could not be decoded: %s", transcode.stderr)
+            raise SourceError("The link did not return a supported, playable video file.")
+    try:
+        probe_video(normalized)
+    except (RuntimeError, ValueError):
+        raise SourceError("The downloaded file is not a complete, playable video.") from None
+    normalized.replace(directory / "source.mp4")
+    downloaded.unlink()
+    return title
+
+
 def prepare_job(root: Path, job) -> None:
     job_id = job["id"]
     with database(root) as db:
@@ -88,10 +159,13 @@ def process_video(root: Path, job, video) -> None:
     folder.mkdir(parents=True, exist_ok=True)
     source = folder / "source.mp4"
     if not source.is_file():
-        title = download(video["youtube_id"], folder)
+        if is_youtube_url(job["url"]):
+            title = download(video["youtube_id"], folder)
+        else:
+            title = download_direct(job["url"], folder)
         with database(root) as db:
             db.execute("UPDATE videos SET title = ? WHERE job_id = ? AND position = ?", (title, *key))
-            if "/watch?" in job["url"]:
+            if not is_youtube_url(job["url"]) or "/watch?" in job["url"]:
                 db.execute("UPDATE jobs SET title = ? WHERE id = ?", (title, job["id"]))
     with database(root) as db:
         db.execute("UPDATE videos SET state = 'dubbing' WHERE job_id = ? AND position = ?", key)

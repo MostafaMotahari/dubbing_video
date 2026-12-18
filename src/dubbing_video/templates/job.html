@@ -6,7 +6,7 @@
     <div class="job-heading"><span class="meta">Job #{{ job.id }}</span>
       <span class="status {{ job.state }}">{{ labels[job.state] }}</span></div>
     <h1 class="job-title">{{ job.title }}</h1>
-    <a class="source" href="{{ job.url }}" target="_blank" rel="noreferrer">View source on YouTube ↗</a>
+    <a class="source" href="{{ job.url }}" target="_blank" rel="noreferrer">{{ 'View source on YouTube' if is_youtube_url(job.url) else 'Open original video link' }} ↗</a>
     {% if job.error %}<p class="error" role="alert">{{ job.error }}</p>{% endif %}
     {% if videos %}
       {% set done = videos|selectattr('state', 'equalto', 'done')|list|length %}

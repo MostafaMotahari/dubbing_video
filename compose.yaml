@@ -57,7 +57,7 @@ services:
       WEB_USER: ${WEB_USER:-admin}
       WEB_PASSWORD: ${WEB_PASSWORD:?Set WEB_PASSWORD in .env}
     healthcheck:
-      test: ["CMD-SHELL", "wget -S --spider -T 3 http://127.0.0.1:8080/ 2>&1 | grep -q '401 Unauthorized'"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "-T", "3", "http://127.0.0.1:8080/healthz"]
       interval: 10s
       timeout: 5s
       start_period: 5s

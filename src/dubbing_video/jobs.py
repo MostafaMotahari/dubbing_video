@@ -5,10 +5,12 @@ import re
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 
 VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
+YOUTUBE_HOSTS = {"youtu.be", "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"}
+MAX_URL_LENGTH = 8192
 FILES = {"video": "lecture.fa.mp4", "subtitles": "lecture.fa.srt", "notes": "lecture.notes.md"}
 ACTIVE = ("queued", "listing", "processing")
 
@@ -47,6 +49,38 @@ def youtube_url(raw: str) -> str:
     if not VIDEO_ID.fullmatch(video_id):
         raise invalid
     return f"https://www.youtube.com/watch?v={video_id}"
+
+
+def is_youtube_url(url: str) -> bool:
+    return urlsplit(url).hostname in YOUTUBE_HOSTS
+
+
+def source_url(raw: str) -> str:
+    """Normalize YouTube links and preserve the query string of direct download URLs."""
+    raw = raw.strip()
+    invalid = ValueError("Enter a YouTube link or an HTTP(S) video download link.")
+    if not raw or len(raw) > MAX_URL_LENGTH or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in raw):
+        raise invalid
+    try:
+        url = urlsplit(raw if "://" in raw else "https://" + raw)
+        if not url.hostname or url.username is not None or url.password is not None:
+            raise invalid
+        # Accessing port also validates malformed and out-of-range port numbers.
+        url.port
+    except ValueError:
+        raise invalid from None
+    if url.scheme not in {"http", "https"}:
+        raise invalid
+    if url.hostname in YOUTUBE_HOSTS:
+        return youtube_url(raw)
+    if "://" not in raw or not raw.lower().startswith(("http://", "https://")):
+        raise invalid
+    return raw.split("#", 1)[0]
+
+
+def direct_title(url: str, filename: str | None = None) -> str:
+    name = filename or unquote(urlsplit(url).path)
+    return Path(name.replace("\\", "/")).stem.strip()[:240] or "Direct video"
 
 
 def data_directory() -> Path:

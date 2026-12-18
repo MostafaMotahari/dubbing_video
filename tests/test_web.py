@@ -5,14 +5,15 @@ import re
 import subprocess
 import wave
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Barrier, Thread
 
 import pytest
 
 pytest.importorskip("flask", reason="install the web extra to exercise the web interface")
 from dubbing_video import worker
 from dubbing_video.config import ChunkScript, DubSegment
-from dubbing_video.jobs import FILES, database, video_directory, youtube_url
+from dubbing_video.jobs import FILES, database, source_url, video_directory, youtube_url
 from dubbing_video.web import create_app
 
 
@@ -40,20 +41,64 @@ def test_video_link(url):
 def test_submit_validation(tmp_path):
     client, token = client_and_token(tmp_path)
     assert client.post("/jobs", data={"url": "https://youtube.com/playlist?list=PLabc"}).status_code == 403
-    for url in ["https://example.org", "https://youtube.com@localhost/watch?v=abc12345_-A",
+    for url in ["example.org", "ftp://example.org/video.mp4", "https://youtube.com@localhost/watch?v=abc12345_-A",
                 "https://youtube.com/redirect?q=https://example.org", "file:///tmp/a", "youtube.com/playlist"]:
         assert client.post("/jobs", data={"token": token, "url": url}).status_code == 400
     assert not worker.process_next(tmp_path)
 
 
-def test_web_to_dubbed_files(tmp_path, monkeypatch):
+def test_direct_source_url_preserves_signed_query():
+    link = "https://files.example.org:8443/lecture%20one.mp4?token=A%2FB%2B%3D&key=abc"
+    assert source_url(link) == link
+    assert source_url(link + "#fragment") == link
+    assert source_url("https://youtu.be/abc12345_-A") == "https://www.youtube.com/watch?v=abc12345_-A"
+
+
+@pytest.fixture
+def video_http_server(tmp_path, monkeypatch):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/download?signature=A%2FB":
+                self.send_response(302)
+                self.send_header("Location", "/media")
+                self.end_headers()
+                return
+            if self.path == "/media":
+                data = (tmp_path / "fixture.mp4").read_bytes()
+                content_type = "application/octet-stream"
+            else:
+                data = b"<html>Download page</html>"
+                content_type = "text/html"
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Disposition", 'attachment; filename="Lecture One.mp4"')
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize("source", ["youtube", "direct", "direct-avi"])
+def test_web_to_dubbed_files(tmp_path, monkeypatch, request, source):
     outputs = tmp_path / "host-outputs"
     monkeypatch.setenv("DUBBING_OUTPUTS", str(outputs))
     # Feed yt-dlp a local metadata fixture and a real MP4, avoiding calls to YouTube.
     src = tmp_path / "fixture.mp4"
+    codecs = ["-c:v", "libx264", "-c:a", "aac"]
+    if source == "direct-avi":
+        codecs = ["-c:v", "rawvideo", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", "-f", "avi"]
     subprocess.run([
         "ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "color=s=160x90:d=2",
-        "-f", "lavfi", "-i", "sine=duration=2", "-c:v", "libx264", "-c:a", "aac", str(src),
+        "-f", "lavfi", "-i", "sine=duration=2", *codecs, str(src),
     ], check=True)
     info = tmp_path / "fixture.info.json"
     info.write_text(json.dumps({
@@ -77,9 +122,14 @@ def test_web_to_dubbed_files(tmp_path, monkeypatch):
     monkeypatch.setattr(worker, "yt_dlp", fixture_download)
     monkeypatch.setattr("dubbing_video.pipeline.dub_chunk_with_live", fake_live_chunk)
     client, token = client_and_token(tmp_path)
-    response = client.post("/jobs", data={"url": "https://youtu.be/abc12345_-A", "token": token})
+    url = "https://youtu.be/abc12345_-A"
+    duplicate_url = "www.youtube.com/watch?v=abc12345_-A"
+    if source != "youtube":
+        url = request.getfixturevalue("video_http_server") + "/download?signature=A%2FB"
+        duplicate_url = url
+    response = client.post("/jobs", data={"url": url, "token": token})
     assert response.status_code == 303
-    duplicate = client.post("/jobs", data={"url": "www.youtube.com/watch?v=abc12345_-A", "token": token})
+    duplicate = client.post("/jobs", data={"url": duplicate_url, "token": token})
     assert duplicate.location == response.location
     assert client.get("/jobs/1/videos/1/video").status_code == 404
     drain_queue(tmp_path)
@@ -93,6 +143,16 @@ def test_web_to_dubbed_files(tmp_path, monkeypatch):
         assert (outputs / "1" / "1" / FILES[kind]).read_bytes() == artifact.data
     assert not (outputs / "1" / "1" / "source.mp4").exists()
     assert client.get("/jobs/1/videos/1/source.mp4").status_code == 404
+
+
+def test_direct_download_rejects_non_video(tmp_path, video_http_server):
+    client, token = client_and_token(tmp_path)
+    client.post("/jobs", data={"url": video_http_server + "/html", "token": token})
+    drain_queue(tmp_path)
+    page = client.get("/jobs/1").data
+    assert b"supported, playable video file" in page
+    assert b"0 of 1 ready" in page
+    assert client.get("/jobs/1/videos/1/video").status_code == 404
 
 
 def test_existing_outputs_are_copied_to_host(tmp_path, monkeypatch):

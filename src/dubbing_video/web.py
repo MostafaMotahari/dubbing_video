@@ -7,16 +7,19 @@ from flask import Flask, abort, redirect, render_template, request, send_file, s
 from waitress import serve
 from werkzeug.utils import secure_filename
 
-from dubbing_video.jobs import ACTIVE, FILES, data_directory, database, initialize, output_directory, video_directory, youtube_url
+from dubbing_video.jobs import (
+    ACTIVE, FILES, MAX_URL_LENGTH, data_directory, database, direct_title, initialize,
+    is_youtube_url, output_directory, source_url, video_directory,
+)
 
 
 def create_app(root: Path | None = None) -> Flask:
     root = root if root is not None else data_directory()
     initialize(root)
     app = Flask(__name__)
-    app.config.update(SECRET_KEY=secrets.token_bytes(32), MAX_CONTENT_LENGTH=8192, SESSION_COOKIE_SAMESITE="Strict")
+    app.config.update(SECRET_KEY=secrets.token_bytes(32), MAX_CONTENT_LENGTH=32768, SESSION_COOKIE_SAMESITE="Strict")
     app.jinja_env.globals.update(
-        active_states=ACTIVE,
+        active_states=ACTIVE, max_url_length=MAX_URL_LENGTH, is_youtube_url=is_youtube_url,
         labels={"queued": "Queued", "listing": "Reading link", "processing": "In progress",
                 "downloading": "Downloading", "dubbing": "Dubbing", "done": "Ready",
                 "partial": "Partially ready", "failed": "Failed"},
@@ -56,10 +59,12 @@ def create_app(root: Path | None = None) -> Flask:
     def submit():
         value = request.form.get("url", "")
         try:
-            url = youtube_url(value)
+            url = source_url(value)
         except ValueError as exc:
             return dashboard(str(exc), value), 400
-        title = "YouTube playlist" if "/playlist?" in url else "YouTube video"
+        title = direct_title(url)
+        if is_youtube_url(url):
+            title = "YouTube playlist" if "/playlist?" in url else "YouTube video"
         with database(root) as db:
             # A double submission must not start two paid runs for the same link.
             db.execute("BEGIN IMMEDIATE")
@@ -110,11 +115,11 @@ def create_app(root: Path | None = None) -> Flask:
             path = video_directory(root, job_id, position) / FILES[kind]
         if video is None or not path.is_file():
             abort(404)
-        stem = secure_filename(video["title"])[:120] or video["youtube_id"]
+        stem = secure_filename(video["title"])[:120] or video["youtube_id"] or f"video-{position}"
         return send_file(path, as_attachment=True, download_name=stem + FILES[kind].removeprefix("lecture"))
 
     return app
 
 
 if __name__ == "__main__":
-    serve(create_app(), host="0.0.0.0", port=8000, max_request_body_size=8192)
+    serve(create_app(), host="0.0.0.0", port=8000, max_request_body_size=32768)

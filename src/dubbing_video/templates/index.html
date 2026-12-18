@@ -1,13 +1,13 @@
 {% extends "base.html" %}
 {% block content %}
   <h1>Dub a lecture<span>.</span></h1>
-  <p class="intro">Turn a YouTube video or playlist into Persian audio, subtitles, and lecture notes.</p>
+  <p class="intro">Turn a YouTube video, playlist, or direct video download into Persian audio, subtitles, and lecture notes.</p>
   <form class="composer" method="post" action="{{ url_for('submit') }}">
     <input type="hidden" name="token" value="{{ form_token }}">
-    <label for="url">YouTube link</label>
+    <label for="url">Video or playlist link</label>
     <div class="input-row">
       <input id="url" name="url" type="text" inputmode="url" autocomplete="url" spellcheck="false"
-             maxlength="2048" required placeholder="Paste a video or playlist link" value="{{ value }}"
+             maxlength="{{ max_url_length }}" required placeholder="Paste a YouTube or direct download link" value="{{ value }}"
              {% if error %}aria-invalid="true" aria-describedby="url-error"{% endif %}>
       <button type="submit">Start dubbing <span aria-hidden="true">→</span></button>
     </div>
