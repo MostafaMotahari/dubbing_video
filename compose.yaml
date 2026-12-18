@@ -1,11 +1,25 @@
 services:
+  outputs-init:
+    image: ${COMPOSE_PROJECT_NAME:-dubbing-video}-app:local
+    pull_policy: never
+    user: "0:0"
+    command: ["sh", "-c", "chown 10001:10001 /outputs && chmod 755 /outputs"]
+    volumes:
+      - ./outputs:/outputs
+
   app:
     image: ${COMPOSE_PROJECT_NAME:-dubbing-video}-app:local
     build: .
     pull_policy: never
     restart: unless-stopped
+    depends_on:
+      outputs-init:
+        condition: service_completed_successfully
+    environment:
+      DUBBING_OUTPUTS: /outputs
     volumes:
       - dubbing-data:/data
+      - ./outputs:/outputs:ro
     healthcheck:
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=3).close()"]
       interval: 15s
@@ -25,8 +39,10 @@ services:
     environment:
       GEMINI_API_KEY: ${GEMINI_API_KEY:?Set GEMINI_API_KEY in .env}
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
+      DUBBING_OUTPUTS: /outputs
     volumes:
       - dubbing-data:/data
+      - ./outputs:/outputs
 
   nginx:
     build: deploy/nginx

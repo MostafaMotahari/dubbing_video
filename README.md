@@ -60,7 +60,9 @@ For SSH access, run this from your computer and open `http://127.0.0.1:8080` in 
 ssh -N -L 8080:127.0.0.1:8080 user@server
 ```
 
-Jobs and results live in the `dubbing-data` Docker volume. Queue reservations are atomic, so concurrent workers claim different videos. After a restart the worker skips finished videos and requeues interrupted tasks. Completed videos retain their outputs and release temporary media. The first command below shows worker errors. The second stops the services and preserves the results.
+The server's `outputs/` folder contains dubbed MP4s, subtitles, and lecture notes at `outputs/<job_id>/<video_position>/`. Docker creates the folder and sets its ownership for the worker automatically. Files remain in the host folder when the containers are removed. Existing completed results in the Docker volume are copied into the new folder when the worker starts.
+
+The SQLite queue and temporary processing files live in the `dubbing-data` Docker volume. Queue reservations are atomic, so concurrent workers claim different videos. After a restart the worker skips finished videos and requeues interrupted tasks. Completed videos retain their outputs and release temporary media. The first command below shows worker errors. The second stops the services and preserves the results.
 
 ```bash
 docker compose logs --tail=100 worker

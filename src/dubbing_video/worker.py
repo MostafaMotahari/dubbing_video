@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 from dubbing_video.config import DubbingConfig
-from dubbing_video.jobs import FILES, VIDEO_ID, data_directory, database, initialize, video_directory
+from dubbing_video.jobs import FILES, VIDEO_ID, data_directory, database, initialize, output_directory, video_directory
 from dubbing_video.pipeline import run_dubbing_pipeline
 
 log = logging.getLogger(__name__)
@@ -99,8 +99,10 @@ def process_video(root: Path, job, video) -> None:
     work = folder / "work"
     if work.exists():
         shutil.rmtree(work)
+    output = output_directory(root, *key)
+    output.mkdir(parents=True, exist_ok=True)
     run_dubbing_pipeline(
-        DubbingConfig(input_video=source, output_video=folder / FILES["video"], workdir=work),
+        DubbingConfig(input_video=source, output_video=output / FILES["video"], workdir=work),
         show_progress=False,
     )
 
@@ -169,6 +171,26 @@ def recover_tasks(root: Path) -> None:
         db.execute("UPDATE videos SET state = 'queued' WHERE state IN ('downloading', 'dubbing')")
         for job in db.execute("SELECT id FROM jobs WHERE state = 'processing'").fetchall():
             finish_job(db, job["id"])
+
+
+def migrate_outputs(root: Path) -> None:
+    """Copy existing completed artifacts into the host output folder on upgrade."""
+    with database(root) as db:
+        completed = db.execute("SELECT job_id, position FROM videos WHERE state = 'done'").fetchall()
+    for video in completed:
+        key = (video["job_id"], video["position"])
+        source = video_directory(root, *key)
+        output = output_directory(root, *key)
+        if source == output:
+            continue
+        for name in FILES.values():
+            old = source / name
+            new = output / name
+            if old.is_file() and not new.exists():
+                output.mkdir(parents=True, exist_ok=True)
+                temporary = new.with_name(new.name + ".part")
+                shutil.copyfile(old, temporary)
+                temporary.replace(new)
 
 
 def process_next(root: Path) -> bool:
@@ -245,6 +267,7 @@ def main() -> None:
     with (root / "worker.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         recover_tasks(root)
+        migrate_outputs(root)
         log.info("Starting %s concurrent video workers", concurrency)
         supervise(root, concurrency)
 

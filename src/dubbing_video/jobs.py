@@ -82,3 +82,10 @@ def initialize(root: Path) -> None:
 
 def video_directory(root: Path, job_id: int, position: int) -> Path:
     return root / "jobs" / str(job_id) / str(position)
+
+
+def output_directory(root: Path, job_id: int, position: int) -> Path:
+    outputs = os.environ.get("DUBBING_OUTPUTS")
+    if outputs:
+        return Path(outputs).resolve() / str(job_id) / str(position)
+    return video_directory(root, job_id, position)

@@ -12,7 +12,7 @@ import pytest
 pytest.importorskip("flask", reason="install the web extra to exercise the web interface")
 from dubbing_video import worker
 from dubbing_video.config import ChunkScript, DubSegment
-from dubbing_video.jobs import database, youtube_url
+from dubbing_video.jobs import FILES, database, video_directory, youtube_url
 from dubbing_video.web import create_app
 
 
@@ -47,6 +47,8 @@ def test_submit_validation(tmp_path):
 
 
 def test_web_to_dubbed_files(tmp_path, monkeypatch):
+    outputs = tmp_path / "host-outputs"
+    monkeypatch.setenv("DUBBING_OUTPUTS", str(outputs))
     # Feed yt-dlp a local metadata fixture and a real MP4, avoiding calls to YouTube.
     src = tmp_path / "fixture.mp4"
     subprocess.run([
@@ -88,7 +90,33 @@ def test_web_to_dubbed_files(tmp_path, monkeypatch):
         artifact = client.get(f"/jobs/1/videos/1/{kind}")
         assert artifact.status_code == 200 and artifact.data
         assert "Lecture_One" + suffix in artifact.headers["Content-Disposition"]
+        assert (outputs / "1" / "1" / FILES[kind]).read_bytes() == artifact.data
+    assert not (outputs / "1" / "1" / "source.mp4").exists()
     assert client.get("/jobs/1/videos/1/source.mp4").status_code == 404
+
+
+def test_existing_outputs_are_copied_to_host(tmp_path, monkeypatch):
+    client, token = client_and_token(tmp_path)
+    client.post("/jobs", data={"url": "https://youtu.be/abc12345_-A", "token": token})
+    assert worker.process_next(tmp_path)
+    old = video_directory(tmp_path, 1, 1)
+    old.mkdir(parents=True)
+    for name in FILES.values():
+        (old / name).write_bytes(b"completed")
+    with database(tmp_path) as db:
+        db.execute("UPDATE videos SET state = 'done'")
+        db.execute("UPDATE jobs SET state = 'done'")
+    outputs = tmp_path / "host-outputs"
+    monkeypatch.setenv("DUBBING_OUTPUTS", str(outputs))
+    assert client.get("/jobs/1/videos/1/video").data == b"completed"
+    worker.migrate_outputs(tmp_path)
+    worker.migrate_outputs(tmp_path)
+    for name in FILES.values():
+        assert (outputs / "1" / "1" / name).read_bytes() == b"completed"
+        assert (old / name).read_bytes() == b"completed"
+    new_client, new_token = client_and_token(tmp_path / "fresh-queue")
+    response = new_client.post("/jobs", data={"url": "https://youtu.be/abc12345_-A", "token": new_token})
+    assert response.location == "/jobs/2"
 
 
 def test_playlist_partial_failure_and_restart(tmp_path, monkeypatch):

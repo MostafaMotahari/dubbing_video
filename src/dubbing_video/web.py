@@ -7,7 +7,7 @@ from flask import Flask, abort, redirect, render_template, request, send_file, s
 from waitress import serve
 from werkzeug.utils import secure_filename
 
-from dubbing_video.jobs import ACTIVE, FILES, data_directory, database, initialize, video_directory, youtube_url
+from dubbing_video.jobs import ACTIVE, FILES, data_directory, database, initialize, output_directory, video_directory, youtube_url
 
 
 def create_app(root: Path | None = None) -> Flask:
@@ -69,7 +69,11 @@ def create_app(root: Path | None = None) -> Flask:
             if existing:
                 job_id = existing["id"]
             else:
-                job_id = db.execute("INSERT INTO jobs (url, title) VALUES (?, ?)", (url, title)).lastrowid
+                job_id = db.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM jobs").fetchone()[0]
+                # Host outputs can survive the removal of the queue volume.
+                while output_directory(root, job_id, 1).parent.exists():
+                    job_id += 1
+                db.execute("INSERT INTO jobs (id, url, title) VALUES (?, ?, ?)", (job_id, url, title))
         return redirect(url_for("detail", job_id=job_id), code=303)
 
     @app.get("/jobs/<int:job_id>")
@@ -101,7 +105,9 @@ def create_app(root: Path | None = None) -> Flask:
             video = db.execute("""
                 SELECT * FROM videos WHERE job_id = ? AND position = ? AND state = 'done'
             """, (job_id, position)).fetchone()
-        path = video_directory(root, job_id, position) / FILES[kind]
+        path = output_directory(root, job_id, position) / FILES[kind]
+        if not path.is_file():
+            path = video_directory(root, job_id, position) / FILES[kind]
         if video is None or not path.is_file():
             abort(404)
         stem = secure_filename(video["title"])[:120] or video["youtube_id"]

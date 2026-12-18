@@ -24,6 +24,7 @@ env/
 !.env.example
 
 # Pipeline caches & generated media artifacts
+/outputs/
 .dub_work_*/
 *.mp4
 *.mkv
