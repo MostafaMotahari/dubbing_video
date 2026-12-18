@@ -13,6 +13,12 @@ YOUTUBE_HOSTS = {"youtu.be", "youtube.com", "www.youtube.com", "m.youtube.com", 
 MAX_URL_LENGTH = 8192
 FILES = {"video": "lecture.fa.mp4", "subtitles": "lecture.fa.srt", "notes": "lecture.notes.md"}
 ACTIVE = ("queued", "listing", "processing")
+YOUTUBE_DOWNLOADERS = {"yt-dlp": "yt-dlp", "vidkraken": "VidKraken"}
+DOWNLOADER_LABELS = {**YOUTUBE_DOWNLOADERS, "direct": "Direct download"}
+
+
+class SourceError(Exception):
+    """A download or playlist error suitable for the job page."""
 
 
 def youtube_url(raw: str) -> str:
@@ -104,7 +110,8 @@ def initialize(root: Path) -> None:
         db.executescript("""
             CREATE TABLE IF NOT EXISTS jobs (
                 id INTEGER PRIMARY KEY, url TEXT NOT NULL, title TEXT NOT NULL,
-                state TEXT NOT NULL DEFAULT 'queued', error TEXT
+                state TEXT NOT NULL DEFAULT 'queued', error TEXT,
+                downloader TEXT NOT NULL DEFAULT 'yt-dlp'
             );
             CREATE TABLE IF NOT EXISTS videos (
                 job_id INTEGER NOT NULL, position INTEGER NOT NULL, youtube_id TEXT NOT NULL,
@@ -112,6 +119,15 @@ def initialize(root: Path) -> None:
                 PRIMARY KEY (job_id, position)
             );
         """)
+        db.execute("BEGIN IMMEDIATE")
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
+        if "downloader" not in columns:
+            db.execute("ALTER TABLE jobs ADD COLUMN downloader TEXT NOT NULL DEFAULT 'yt-dlp'")
+            db.execute("""
+                UPDATE jobs SET downloader = 'direct'
+                WHERE url NOT LIKE 'https://www.youtube.com/watch?%'
+                    AND url NOT LIKE 'https://www.youtube.com/playlist?%'
+            """)
 
 
 def video_directory(root: Path, job_id: int, position: int) -> Path:

@@ -38,6 +38,8 @@ chmod 600 .env
 
 Set `GEMINI_API_KEY` and `WEB_PASSWORD` in `.env`. The login name defaults to `admin`. Change `WEB_USER` to choose another. Single-quote passwords containing dollar signs or spaces, then start the stack.
 
+To enable VidKraken, fill in `VIDKRAKEN_API_KEY` in the same file with the key from your VidKraken dashboard. yt-dlp and direct downloads work with this setting empty.
+
 ```bash
 docker compose up -d --build --wait
 ```
@@ -50,9 +52,13 @@ You can also paste direct HTTP or HTTPS video download URLs from other hosts, in
 
 The worker downloads YouTube videos with yt-dlp and runs the project's default Persian Live pipeline. The image includes FFmpeg, ffprobe, Deno, and the matching yt-dlp JavaScript scripts. [yt-dlp](https://github.com/yt-dlp/yt-dlp) · [yt-dlp runtime requirements](https://github.com/yt-dlp/yt-dlp/wiki/EJS) · [FFmpeg binaries](https://github.com/wader/static-ffmpeg)
 
+Select **VidKraken** in the YouTube downloader dropdown to request a video through its API instead. The worker requests 1080p MP4 (or the best lower resolution available), polls the download job, and fetches the resulting media URL. yt-dlp still lists the entries of playlists, and VidKraken downloads each individual video. The selected service is saved with the job so queued jobs and retries use the same downloader. VidKraken uses your account's download allowance. Restarted workers resume saved remote downloads, and deleting a local job stops local processing while an already submitted remote download may still finish. [VidKraken download API](https://vidkraken.com/docs/endpoint/tag/download)
+
 The persistent SQLite queue manages individual videos across submitted jobs. By default, two isolated worker processes run concurrently, including videos from the same playlist. Set `WORKER_CONCURRENCY` in `.env` to adjust the number according to server capacity and Gemini API limits. Playlists are displayed in their original order.
 
 The job page updates automatically and offers the MP4, SRT, and lecture notes as each video finishes. You can close the browser while it runs. A failed video leaves the rest of the playlist running. Select **Retry failed videos** to queue the unfinished entries again.
+
+Use **Delete** on a queue row to remove the entire job and cancel its queued or running videos. Previously saved files remain available in the host's `outputs/` folder.
 
 Only nginx publishes a host port. It listens on port 8080 inside its container and defaults to port 8080 on the server, leaving server ports 80 and 443 available for existing services. HTTP Basic authentication covers the form, job pages, and file downloads. The default address is loopback. For remote access, use an SSH tunnel or an HTTPS reverse proxy. Set `WEB_BIND_ADDRESS` to a specific server IP if a reverse proxy on another machine needs to reach nginx. Set `WEB_PORT` in `.env` to choose another host port. [nginx HTTP Basic authentication](https://nginx.org/en/docs/http/ngx_http_auth_basic_module.html)
 

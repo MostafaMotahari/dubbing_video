@@ -1,17 +1,21 @@
 """Exercise the web queue, downloader handoff, recovery, and published artifacts."""
 
 import json
+import os
 import re
+import sqlite3
 import subprocess
+import sys
+import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Barrier, Thread
+from threading import Barrier, Event, Thread
 
 import pytest
 
 pytest.importorskip("flask", reason="install the web extra to exercise the web interface")
-from dubbing_video import worker
+from dubbing_video import vidkraken, worker
 from dubbing_video.config import ChunkScript, DubSegment
 from dubbing_video.jobs import FILES, database, source_url, video_directory, youtube_url
 from dubbing_video.web import create_app
@@ -56,14 +60,50 @@ def test_direct_source_url_preserves_signed_query():
 
 @pytest.fixture
 def video_http_server(tmp_path, monkeypatch):
+    poll_count = 0
+
     class Handler(BaseHTTPRequestHandler):
+        def send_json(self, result):
+            data = json.dumps(result).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if (self.path != "/api/v2/download" or self.headers.get("Authorization") != "Bearer fixture-key"
+                    or not self.headers.get("Idempotency-Key")
+                    or body != {"url": "https://www.youtube.com/watch?v=abc12345_-A", "format": "1080"}):
+                self.send_error(400)
+                return
+            self.send_json({"jobId": "fixture-job", "title": "Lecture One", "status": "IN_QUEUE"})
+
         def do_GET(self):
+            nonlocal poll_count
+            if self.path == "/api/v2/download/fixture-job":
+                if self.headers.get("Authorization") != "Bearer fixture-key":
+                    self.send_error(401)
+                    return
+                poll_count += 1
+                if poll_count == 1:
+                    self.send_json({"status": "IN_PROGRESS"})
+                else:
+                    self.send_json({
+                        "status": "COMPLETED", "title": "Lecture One",
+                        "downloadUrl": f"http://127.0.0.1:{self.server.server_port}/media",
+                    })
+                return
             if self.path == "/download?signature=A%2FB":
                 self.send_response(302)
                 self.send_header("Location", "/media")
                 self.end_headers()
                 return
             if self.path == "/media":
+                if self.headers.get("Authorization"):
+                    self.send_error(403)
+                    return
                 data = (tmp_path / "fixture.mp4").read_bytes()
                 content_type = "application/octet-stream"
             else:
@@ -87,7 +127,7 @@ def video_http_server(tmp_path, monkeypatch):
             thread.join()
 
 
-@pytest.mark.parametrize("source", ["youtube", "direct", "direct-avi"])
+@pytest.mark.parametrize("source", ["youtube", "vidkraken", "direct", "direct-avi"])
 def test_web_to_dubbed_files(tmp_path, monkeypatch, request, source):
     outputs = tmp_path / "host-outputs"
     monkeypatch.setenv("DUBBING_OUTPUTS", str(outputs))
@@ -124,12 +164,19 @@ def test_web_to_dubbed_files(tmp_path, monkeypatch, request, source):
     client, token = client_and_token(tmp_path)
     url = "https://youtu.be/abc12345_-A"
     duplicate_url = "www.youtube.com/watch?v=abc12345_-A"
-    if source != "youtube":
+    downloader = "yt-dlp"
+    if source == "vidkraken":
+        downloader = "vidkraken"
+        monkeypatch.setenv("VIDKRAKEN_API_KEY", "fixture-key")
+        monkeypatch.setattr(vidkraken, "API_URL", request.getfixturevalue("video_http_server") + "/api/v2")
+        monkeypatch.setattr(vidkraken, "POLL_INTERVAL", 0)
+        monkeypatch.setattr(worker, "yt_dlp", lambda *args: pytest.fail("VidKraken must download the selected video"))
+    elif source != "youtube":
         url = request.getfixturevalue("video_http_server") + "/download?signature=A%2FB"
         duplicate_url = url
-    response = client.post("/jobs", data={"url": url, "token": token})
+    response = client.post("/jobs", data={"url": url, "token": token, "downloader": downloader})
     assert response.status_code == 303
-    duplicate = client.post("/jobs", data={"url": duplicate_url, "token": token})
+    duplicate = client.post("/jobs", data={"url": duplicate_url, "token": token, "downloader": downloader})
     assert duplicate.location == response.location
     assert client.get("/jobs/1/videos/1/video").status_code == 404
     drain_queue(tmp_path)
@@ -143,6 +190,55 @@ def test_web_to_dubbed_files(tmp_path, monkeypatch, request, source):
         assert (outputs / "1" / "1" / FILES[kind]).read_bytes() == artifact.data
     assert not (outputs / "1" / "1" / "source.mp4").exists()
     assert client.get("/jobs/1/videos/1/source.mp4").status_code == 404
+    if source == "vidkraken":
+        assert b"VidKraken" in page.data
+
+
+def test_vidkraken_resumes_pending_api_job(tmp_path, monkeypatch):
+    monkeypatch.setenv("VIDKRAKEN_API_KEY", "test")
+    checkpoint = tmp_path / "vidkraken.json"
+    calls = []
+
+    def fake_api(key, path, payload=None, idempotency_key=None):
+        calls.append((path, idempotency_key))
+        if path == "/download":
+            return {"jobId": "remote-id", "title": "Lecture"}
+        if len(calls) == 2:
+            raise worker.SourceError("Temporary API failure")
+        return {"status": "COMPLETED", "downloadUrl": "https://cdn.example.com/media?signature=abc"}
+
+    monkeypatch.setattr(vidkraken, "api_request", fake_api)
+    with pytest.raises(worker.SourceError, match="Temporary API failure"):
+        vidkraken.ready_download("abc12345_-A", checkpoint)
+    assert json.loads(checkpoint.read_text())["job_id"] == "remote-id"
+    assert vidkraken.ready_download("abc12345_-A", checkpoint) == (
+        "Lecture", "https://cdn.example.com/media?signature=abc"
+    )
+    assert [path for path, _ in calls] == ["/download", "/download/remote-id", "/download/remote-id"]
+    assert calls[0][1]
+
+
+def test_downloader_selection_and_existing_queue_migration(tmp_path):
+    with sqlite3.connect(tmp_path / "jobs.sqlite3") as db:
+        db.executescript("""
+            CREATE TABLE jobs (id INTEGER PRIMARY KEY, url TEXT NOT NULL, title TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'queued', error TEXT);
+            INSERT INTO jobs (id,url,title) VALUES (1,'https://www.youtube.com/watch?v=abc12345_-A','Old video');
+            INSERT INTO jobs (id,url,title) VALUES (2,'https://cdn.example.com/lecture.mp4','Old direct video');
+        """)
+    client, token = client_and_token(tmp_path)
+    assert b"VidKraken" in client.get("/").data
+    link = "https://youtu.be/abc12345_-A"
+    assert client.post("/jobs", data={"url": link, "token": token, "downloader": "invalid"}).status_code == 400
+    assert client.post("/jobs", data={"url": link, "token": token, "downloader": "yt-dlp"}).location == "/jobs/1"
+    assert client.post("/jobs", data={"url": link, "token": token, "downloader": "vidkraken"}).location == "/jobs/3"
+    assert client.post("/jobs", data={
+        "url": "https://cdn.example.com/lecture.mp4", "token": token, "downloader": "vidkraken",
+    }).location == "/jobs/2"
+    with database(tmp_path) as db:
+        assert [row["downloader"] for row in db.execute("SELECT downloader FROM jobs ORDER BY id")] == [
+            "yt-dlp", "direct", "vidkraken"
+        ]
 
 
 def test_direct_download_rejects_non_video(tmp_path, video_http_server):
@@ -179,10 +275,11 @@ def test_existing_outputs_are_copied_to_host(tmp_path, monkeypatch):
     assert response.location == "/jobs/2"
 
 
-def test_playlist_partial_failure_and_restart(tmp_path, monkeypatch):
+@pytest.mark.parametrize("downloader", ["yt-dlp", "vidkraken"])
+def test_playlist_partial_failure_and_restart(tmp_path, monkeypatch, downloader):
     client, token = client_and_token(tmp_path)
     playlist = "https://www.youtube.com/playlist?list=PLabc"
-    client.post("/jobs", data={"url": playlist + "&si=ignored", "token": token})
+    client.post("/jobs", data={"url": playlist + "&si=ignored", "token": token, "downloader": downloader})
     ids = ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"]
 
     def flat_playlist(*args):
@@ -193,6 +290,7 @@ def test_playlist_partial_failure_and_restart(tmp_path, monkeypatch):
     seen = []
 
     def process(root, job, video):
+        assert job["downloader"] == downloader
         seen.append(video["youtube_id"])
         if video["position"] == 2 and len(seen) == 2:
             raise worker.SourceError("Private video")
@@ -234,3 +332,104 @@ def test_concurrent_workers_claim_distinct_videos(tmp_path, monkeypatch):
     assert sorted(processed) == [1, 2]
     assert b"2 of 2 ready" in client.get("/jobs/1").data
     assert not worker.process_next(tmp_path)
+
+
+def test_delete_job_removes_row_and_preserves_completed_files(tmp_path):
+    client, token = client_and_token(tmp_path)
+    link = "https://youtu.be/abc12345_-A"
+    client.post("/jobs", data={"url": link, "token": token})
+    assert b'Delete job #1' in client.get("/").data
+    assert client.get("/jobs/1/delete").status_code == 405
+    assert client.post("/jobs/1/delete").status_code == 403
+
+    assert worker.process_next(tmp_path)
+    folder = video_directory(tmp_path, 1, 1)
+    folder.mkdir(parents=True)
+    (folder / FILES["video"]).write_bytes(b"completed video")
+    with database(tmp_path) as db:
+        db.execute("UPDATE videos SET state = 'done'")
+        db.execute("UPDATE jobs SET state = 'done'")
+    assert client.post("/jobs/1/delete", data={"token": token}).location == "/"
+    assert b'Delete job #1' not in client.get("/").data
+    assert client.get("/jobs/1").status_code == 404
+    assert client.get("/jobs/1/videos/1/video").status_code == 404
+    assert (folder / FILES["video"]).read_bytes() == b"completed video"
+    assert not worker.process_next(tmp_path)
+    assert client.post("/jobs", data={"url": link, "token": token}).location == "/jobs/2"
+    client.post("/jobs/2/delete", data={"token": token})
+    assert not worker.process_next(tmp_path)
+    assert client.get("/jobs/2").status_code == 404
+
+
+def test_delete_during_playlist_listing_does_not_restore_job(tmp_path, monkeypatch):
+    client, token = client_and_token(tmp_path)
+    client.post("/jobs", data={"url": "https://youtube.com/playlist?list=PLabc", "token": token})
+
+    def list_and_delete(url):
+        client.post("/jobs/1/delete", data={"token": token})
+        return "Course", [("aaaaaaaaaaa", "One")]
+
+    monkeypatch.setattr(worker, "list_videos", list_and_delete)
+    assert worker.process_next(tmp_path)
+    assert not worker.process_next(tmp_path)
+    with database(tmp_path) as db:
+        assert db.execute("SELECT state FROM jobs WHERE id=1").fetchone()[0] == "deleted"
+        assert db.execute("SELECT COUNT(*) FROM videos").fetchone()[0] == 0
+
+
+def test_delete_cancels_running_worker_without_stopping_other_jobs(tmp_path, monkeypatch):
+    started = {"/slow-one": Event(), "/slow-two": Event()}
+    release = Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path not in started:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", "4096")
+            self.end_headers()
+            self.wfile.flush()
+            started[self.path].set()
+            release.wait(timeout=20)
+
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    client, token = client_and_token(tmp_path)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        origin = f"http://127.0.0.1:{server.server_port}"
+        for path in started:
+            client.post("/jobs", data={"url": origin + path, "token": token})
+        log_path = tmp_path / "worker.log"
+        with log_path.open("w") as log:
+            process = subprocess.Popen(
+                [sys.executable, "-m", "dubbing_video.worker"],
+                env={**os.environ, "DUBBING_DATA": str(tmp_path), "WORKER_CONCURRENCY": "2"},
+                stdout=log, stderr=log,
+            )
+            try:
+                assert all(event.wait(timeout=10) for event in started.values())
+                client.post("/jobs/1/delete", data={"token": token})
+                response = client.post("/jobs", data={"url": origin + "/missing", "token": token})
+                assert response.location == "/jobs/3"
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    with database(tmp_path) as db:
+                        states = [row["state"] for row in db.execute("SELECT state FROM jobs ORDER BY id")]
+                    if states == ["deleted", "processing", "failed"]:
+                        break
+                    assert process.poll() is None, log_path.read_text()
+                    time.sleep(0.1)
+                assert states == ["deleted", "processing", "failed"], log_path.read_text()
+                assert "Cancelled job 1" in log_path.read_text()
+                assert client.get("/jobs/1").status_code == 404
+                with database(tmp_path) as db:
+                    assert db.execute("SELECT state FROM videos WHERE job_id=1").fetchone()[0] == "cancelled"
+                assert process.poll() is None
+            finally:
+                release.set()
+                process.terminate()
+                process.wait(timeout=10)
+                server.shutdown()
+                thread.join()

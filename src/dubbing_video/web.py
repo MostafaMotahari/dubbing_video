@@ -8,8 +8,8 @@ from waitress import serve
 from werkzeug.utils import secure_filename
 
 from dubbing_video.jobs import (
-    ACTIVE, FILES, MAX_URL_LENGTH, data_directory, database, direct_title, initialize,
-    is_youtube_url, output_directory, source_url, video_directory,
+    ACTIVE, DOWNLOADER_LABELS, FILES, MAX_URL_LENGTH, YOUTUBE_DOWNLOADERS, YOUTUBE_HOSTS,
+    data_directory, database, direct_title, initialize, is_youtube_url, output_directory, source_url, video_directory,
 )
 
 
@@ -20,6 +20,8 @@ def create_app(root: Path | None = None) -> Flask:
     app.config.update(SECRET_KEY=secrets.token_bytes(32), MAX_CONTENT_LENGTH=32768, SESSION_COOKIE_SAMESITE="Strict")
     app.jinja_env.globals.update(
         active_states=ACTIVE, max_url_length=MAX_URL_LENGTH, is_youtube_url=is_youtube_url,
+        youtube_downloaders=YOUTUBE_DOWNLOADERS, downloader_labels=DOWNLOADER_LABELS,
+        youtube_hosts=sorted(YOUTUBE_HOSTS),
         labels={"queued": "Queued", "listing": "Reading link", "processing": "In progress",
                 "downloading": "Downloading", "dubbing": "Dubbing", "done": "Ready",
                 "partial": "Partially ready", "failed": "Failed"},
@@ -38,14 +40,15 @@ def create_app(root: Path | None = None) -> Flask:
             session["form_token"] = secrets.token_hex(24)
         return {"form_token": session["form_token"]}
 
-    def dashboard(error=None, value=""):
+    def dashboard(error=None, value="", downloader="yt-dlp"):
         with database(root) as db:
             jobs = db.execute("""
                 SELECT j.*, COUNT(v.position) AS total, COUNT(CASE WHEN v.state = 'done' THEN 1 END) AS done
                 FROM jobs j LEFT JOIN videos v ON j.id = v.job_id
+                WHERE j.state != 'deleted'
                 GROUP BY j.id ORDER BY j.id DESC
             """).fetchall()
-        return render_template("index.html", jobs=jobs, error=error, value=value)
+        return render_template("index.html", jobs=jobs, error=error, value=value, downloader=downloader)
 
     @app.get("/")
     def index():
@@ -58,19 +61,24 @@ def create_app(root: Path | None = None) -> Flask:
     @app.post("/jobs")
     def submit():
         value = request.form.get("url", "")
+        downloader = request.form.get("downloader", "yt-dlp")
         try:
             url = source_url(value)
         except ValueError as exc:
-            return dashboard(str(exc), value), 400
+            return dashboard(str(exc), value, downloader), 400
         title = direct_title(url)
         if is_youtube_url(url):
+            if downloader not in YOUTUBE_DOWNLOADERS:
+                return dashboard("Select a supported YouTube downloader.", value), 400
             title = "YouTube playlist" if "/playlist?" in url else "YouTube video"
+        else:
+            downloader = "direct"
         with database(root) as db:
             # A double submission must not start two paid runs for the same link.
             db.execute("BEGIN IMMEDIATE")
             existing = db.execute("""
-                SELECT id FROM jobs WHERE url = ? AND state IN ('queued', 'listing', 'processing')
-            """, (url,)).fetchone()
+                SELECT id FROM jobs WHERE url = ? AND downloader = ? AND state IN ('queued', 'listing', 'processing')
+            """, (url, downloader)).fetchone()
             if existing:
                 job_id = existing["id"]
             else:
@@ -78,13 +86,14 @@ def create_app(root: Path | None = None) -> Flask:
                 # Host outputs can survive the removal of the queue volume.
                 while output_directory(root, job_id, 1).parent.exists():
                     job_id += 1
-                db.execute("INSERT INTO jobs (id, url, title) VALUES (?, ?, ?)", (job_id, url, title))
+                db.execute("INSERT INTO jobs (id, url, title, downloader) VALUES (?, ?, ?, ?)",
+                           (job_id, url, title, downloader))
         return redirect(url_for("detail", job_id=job_id), code=303)
 
     @app.get("/jobs/<int:job_id>")
     def detail(job_id):
         with database(root) as db:
-            job = db.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            job = db.execute("SELECT * FROM jobs WHERE id = ? AND state != 'deleted'", (job_id,)).fetchone()
             if job is None:
                 abort(404)
             videos = db.execute("SELECT * FROM videos WHERE job_id = ? ORDER BY position", (job_id,)).fetchall()
@@ -102,13 +111,26 @@ def create_app(root: Path | None = None) -> Flask:
                            (job_id,))
         return redirect(url_for("detail", job_id=job_id), code=303)
 
+    @app.post("/jobs/<int:job_id>/delete")
+    def delete_job(job_id):
+        with database(root) as db:
+            # Keep the ID reserved so in-flight workers and old output folders
+            # cannot accidentally be associated with a newly submitted job.
+            db.execute("UPDATE jobs SET state = 'deleted' WHERE id = ?", (job_id,))
+            db.execute("""
+                UPDATE videos SET state = 'cancelled'
+                WHERE job_id = ? AND state IN ('queued', 'downloading', 'dubbing')
+            """, (job_id,))
+        return redirect(url_for("index"), code=303)
+
     @app.get("/jobs/<int:job_id>/videos/<int:position>/<kind>")
     def artifact(job_id, position, kind):
         if kind not in FILES:
             abort(404)
         with database(root) as db:
             video = db.execute("""
-                SELECT * FROM videos WHERE job_id = ? AND position = ? AND state = 'done'
+                SELECT v.* FROM videos v JOIN jobs j ON j.id = v.job_id
+                WHERE v.job_id = ? AND v.position = ? AND v.state = 'done' AND j.state != 'deleted'
             """, (job_id, position)).fetchone()
         path = output_directory(root, job_id, position) / FILES[kind]
         if not path.is_file():

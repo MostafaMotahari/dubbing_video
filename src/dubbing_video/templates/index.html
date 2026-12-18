@@ -11,6 +11,14 @@
              {% if error %}aria-invalid="true" aria-describedby="url-error"{% endif %}>
       <button type="submit">Start dubbing <span aria-hidden="true">→</span></button>
     </div>
+    <div class="downloader-field">
+      <label for="downloader">YouTube downloader</label>
+      <select id="downloader" name="downloader" data-youtube-hosts='{{ youtube_hosts|tojson }}'>
+        {% for key, name in youtube_downloaders.items() %}
+          <option value="{{ key }}" {% if downloader == key %}selected{% endif %}>{{ name }}</option>
+        {% endfor %}
+      </select>
+    </div>
     {% if error %}<p class="error" role="alert" id="url-error">{{ error }}</p>{% endif %}
   </form>
   <section id="activity" data-refresh="{{ url_for('index') }}" aria-label="Dubbing queue">
@@ -19,9 +27,16 @@
       <ul class="rows">
         {% for job in jobs %}<li class="job-row">
           <div><a class="item-title" href="{{ url_for('detail', job_id=job.id) }}">{{ job.title }}</a>
-            <p class="meta">Job #{{ job.id }}{% if job.total %} · {{ job.done }} of {{ job.total }} ready{% endif %}</p>
+            <p class="meta">Job #{{ job.id }} · {{ downloader_labels[job.downloader] }}{% if job.total %} · {{ job.done }} of {{ job.total }} ready{% endif %}</p>
           </div>
-          <span class="status {{ job.state }}">{{ labels[job.state] }}</span>
+          <div class="row-actions">
+            <span class="status {{ job.state }}">{{ labels[job.state] }}</span>
+            <form method="post" action="{{ url_for('delete_job', job_id=job.id) }}"
+                  data-confirm="Delete this job from the queue and stop any remaining work? Existing output files will be kept.">
+              <input type="hidden" name="token" value="{{ form_token }}">
+              <button class="delete-job" id="delete-job-{{ job.id }}" type="submit" aria-label="Delete job #{{ job.id }}">Delete</button>
+            </form>
+          </div>
         </li>{% endfor %}
       </ul>
     {% else %}

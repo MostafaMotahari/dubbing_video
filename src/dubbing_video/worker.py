@@ -18,17 +18,20 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from dubbing_video.config import DubbingConfig
 from dubbing_video.jobs import (
-    FILES, VIDEO_ID, data_directory, database, direct_title, initialize, is_youtube_url,
+    FILES, VIDEO_ID, SourceError, data_directory, database, direct_title, initialize, is_youtube_url,
     output_directory, source_url, video_directory,
 )
 from dubbing_video.media import probe_video
 from dubbing_video.pipeline import run_dubbing_pipeline
+from dubbing_video.vidkraken import ready_download
 
 log = logging.getLogger(__name__)
 
 
-class SourceError(Exception):
-    """A download or playlist error suitable for the job page."""
+class DirectDownloadHTTPError(SourceError):
+    def __init__(self, status: int):
+        self.status = status
+        super().__init__(f"Video download failed with HTTP {status}.")
 
 
 def yt_dlp(*args: str) -> dict:
@@ -105,7 +108,7 @@ def download_direct(url: str, directory: Path) -> str:
             if length is not None and downloaded.stat().st_size != int(length):
                 raise SourceError("The video download was incomplete. Retry the job.")
     except HTTPError as exc:
-        raise SourceError(f"Video download failed with HTTP {exc.code}.") from None
+        raise DirectDownloadHTTPError(exc.code) from None
     except (URLError, HTTPException, ConnectionError, TimeoutError, ValueError):
         raise SourceError("Could not download the video from this link. Check the link and retry.") from None
 
@@ -137,20 +140,41 @@ def download_direct(url: str, directory: Path) -> str:
     return title
 
 
+def download_vidkraken(video_id: str, directory: Path) -> str:
+    incoming = directory / "incoming"
+    incoming.mkdir(exist_ok=True)
+    checkpoint = incoming / "vidkraken.json"
+    title, url = ready_download(video_id, checkpoint)
+    try:
+        download_direct(url, directory)
+    except DirectDownloadHTTPError as exc:
+        if exc.status in {403, 404, 410}:
+            checkpoint.unlink(missing_ok=True)
+        raise
+    return title
+
+
 def prepare_job(root: Path, job) -> None:
     job_id = job["id"]
     with database(root) as db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("SELECT state FROM jobs WHERE id = ?", (job_id,)).fetchone()["state"] != "listing":
+            return
         if db.execute("SELECT 1 FROM videos WHERE job_id = ? LIMIT 1", (job_id,)).fetchone():
             db.execute("UPDATE jobs SET state = 'processing' WHERE id = ?", (job_id,))
             finish_job(db, job_id)
             return
     title, entries = list_videos(job["url"])
     with database(root) as db:
+        updated = db.execute("""
+            UPDATE jobs SET title = ?, state = 'processing' WHERE id = ? AND state = 'listing'
+        """, (title, job_id)).rowcount
+        if not updated:
+            return
         db.executemany(
             "INSERT INTO videos (job_id, position, youtube_id, title) VALUES (?, ?, ?, ?)",
             [(job_id, i, video_id, name) for i, (video_id, name) in enumerate(entries, 1)],
         )
-        db.execute("UPDATE jobs SET title = ?, state = 'processing' WHERE id = ?", (title, job_id))
 
 
 def process_video(root: Path, job, video) -> None:
@@ -160,7 +184,10 @@ def process_video(root: Path, job, video) -> None:
     source = folder / "source.mp4"
     if not source.is_file():
         if is_youtube_url(job["url"]):
-            title = download(video["youtube_id"], folder)
+            if job["downloader"] == "vidkraken":
+                title = download_vidkraken(video["youtube_id"], folder)
+            else:
+                title = download(video["youtube_id"], folder)
         else:
             title = download_direct(job["url"], folder)
         with database(root) as db:
@@ -168,7 +195,11 @@ def process_video(root: Path, job, video) -> None:
             if not is_youtube_url(job["url"]) or "/watch?" in job["url"]:
                 db.execute("UPDATE jobs SET title = ? WHERE id = ?", (title, job["id"]))
     with database(root) as db:
-        db.execute("UPDATE videos SET state = 'dubbing' WHERE job_id = ? AND position = ?", key)
+        updated = db.execute("""
+            UPDATE videos SET state = 'dubbing' WHERE job_id = ? AND position = ? AND state = 'downloading'
+        """, key).rowcount
+        if not updated:
+            return
     # A killed ffmpeg process can leave partial cache files. Restart only this video.
     work = folder / "work"
     if work.exists():
@@ -242,6 +273,10 @@ def recover_tasks(root: Path) -> None:
     """Return reservations from the previous worker instance to the queue."""
     with database(root) as db:
         db.execute("UPDATE jobs SET state = 'queued' WHERE state = 'listing'")
+        db.execute("""
+            UPDATE videos SET state = 'cancelled' WHERE state IN ('queued', 'downloading', 'dubbing')
+                AND job_id IN (SELECT id FROM jobs WHERE state = 'deleted')
+        """)
         db.execute("UPDATE videos SET state = 'queued' WHERE state IN ('downloading', 'dubbing')")
         for job in db.execute("SELECT id FROM jobs WHERE state = 'processing'").fetchall():
             finish_job(db, job["id"])
@@ -267,20 +302,25 @@ def migrate_outputs(root: Path) -> None:
                 temporary.replace(new)
 
 
-def process_next(root: Path) -> bool:
-    task = claim_task(root)
-    if task is None:
-        return False
-    job, video = task
+def job_deleted(root: Path, job_id: int) -> bool:
+    with database(root) as db:
+        return db.execute("SELECT state FROM jobs WHERE id = ?", (job_id,)).fetchone()["state"] == "deleted"
+
+
+def process_task(root: Path, job, video) -> None:
     job_id = job["id"]
+    if job_deleted(root, job_id):
+        return
     if video is None:
         try:
             prepare_job(root, job)
         except Exception as exc:
             log.exception("Job %s failed", job_id)
             with database(root) as db:
-                db.execute("UPDATE jobs SET state = 'failed', error = ? WHERE id = ?", (error_message(exc), job_id))
-        return True
+                db.execute("""
+                    UPDATE jobs SET state = 'failed', error = ? WHERE id = ? AND state = 'listing'
+                """, (error_message(exc), job_id))
+        return
     position = video["position"]
     error = None
     try:
@@ -289,39 +329,82 @@ def process_next(root: Path) -> bool:
         log.exception("Job %s video %s failed", job_id, position)
         error = error_message(exc)
     with database(root) as db:
-        db.execute("UPDATE videos SET state = ?, error = ? WHERE job_id = ? AND position = ?",
-                   ("failed" if error else "done", error, job_id, position))
+        db.execute("""
+            UPDATE videos SET state = ?, error = ? WHERE job_id = ? AND position = ?
+                AND state IN ('downloading', 'dubbing')
+        """, ("failed" if error else "done", error, job_id, position))
         finish_job(db, job_id)
     if error is None:
         cleanup_video(root, job_id, position)
+
+
+def process_next(root: Path, active_task=None) -> bool:
+    task = claim_task(root)
+    if task is None:
+        return False
+    job, video = task
+    if active_task is not None:
+        with active_task.get_lock():
+            active_task[:] = (job["id"], video["position"] if video is not None else 0)
+    try:
+        process_task(root, job, video)
+    finally:
+        if active_task is not None:
+            with active_task.get_lock():
+                active_task[:] = (0, 0)
     return True
 
 
-def run_worker(root: Path) -> None:
+def run_worker(root: Path, active_task) -> None:
+    # Each worker and its FFmpeg/yt-dlp subprocesses form a separate process group.
+    os.setsid()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(processName)s %(levelname)s %(message)s")
     while True:
-        if not process_next(root):
+        if not process_next(root, active_task):
             time.sleep(1)
 
 
 def supervise(root: Path, concurrency: int) -> None:
     ctx = multiprocessing.get_context("spawn")
     processes = []
+
+    def start_worker(number):
+        active_task = ctx.Array("q", [0, 0])
+        process = ctx.Process(target=run_worker, args=(root, active_task), name=f"video-worker-{number + 1}")
+        process.start()
+        return process, active_task
+
     try:
         for number in range(concurrency):
-            process = ctx.Process(target=run_worker, args=(root,), name=f"video-worker-{number + 1}")
-            process.start()
-            processes.append(process)
+            processes.append(start_worker(number))
         while True:
-            for process in processes:
+            for number, (process, active_task) in enumerate(processes):
                 if process.exitcode is not None:
                     raise RuntimeError(f"{process.name} exited with code {process.exitcode}")
+                lock = active_task.get_lock()
+                if not lock.acquire(timeout=0.1):
+                    continue
+                try:
+                    job_id, position = active_task[:]
+                    cancelled = bool(job_id and job_deleted(root, job_id))
+                    if cancelled:
+                        # Holding the reservation lock prevents the worker from
+                        # switching to a different task between checking and killing.
+                        os.killpg(process.pid, signal.SIGKILL)
+                finally:
+                    lock.release()
+                if cancelled:
+                    process.join()
+                    if position:
+                        cleanup_video(root, job_id, position)
+                    log.info("Cancelled job %s in %s", job_id, process.name)
+                    processes[number] = start_worker(number)
             time.sleep(1)
     finally:
-        for process in processes:
+        for process, _ in processes:
             if process.is_alive():
                 process.terminate()
-        for process in processes:
+        for process, _ in processes:
             process.join()
 
 

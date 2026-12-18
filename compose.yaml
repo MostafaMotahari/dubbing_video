@@ -38,6 +38,7 @@ services:
         condition: service_healthy
     environment:
       GEMINI_API_KEY: ${GEMINI_API_KEY:?Set GEMINI_API_KEY in .env}
+      VIDKRAKEN_API_KEY: ${VIDKRAKEN_API_KEY:-}
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
       DUBBING_OUTPUTS: /outputs
     volumes:
