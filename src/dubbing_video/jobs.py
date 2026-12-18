@@ -13,6 +13,8 @@ YOUTUBE_HOSTS = {"youtu.be", "youtube.com", "www.youtube.com", "m.youtube.com", 
 MAX_URL_LENGTH = 8192
 FILES = {"video": "lecture.fa.mp4", "subtitles": "lecture.fa.srt", "notes": "lecture.notes.md"}
 ACTIVE = ("queued", "listing", "processing")
+STOPPING = ("cancelling", "deleting")
+STOPPED = ("cancelled", "deleted")
 YOUTUBE_DOWNLOADERS = {"yt-dlp": "yt-dlp", "vidkraken": "VidKraken"}
 DOWNLOADER_LABELS = {**YOUTUBE_DOWNLOADERS, "direct": "Direct download"}
 

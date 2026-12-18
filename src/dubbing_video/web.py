@@ -8,7 +8,7 @@ from waitress import serve
 from werkzeug.utils import secure_filename
 
 from dubbing_video.jobs import (
-    ACTIVE, DOWNLOADER_LABELS, FILES, MAX_URL_LENGTH, YOUTUBE_DOWNLOADERS, YOUTUBE_HOSTS,
+    ACTIVE, STOPPING, DOWNLOADER_LABELS, FILES, MAX_URL_LENGTH, YOUTUBE_DOWNLOADERS, YOUTUBE_HOSTS,
     data_directory, database, direct_title, initialize, is_youtube_url, output_directory, source_url, video_directory,
 )
 
@@ -19,12 +19,13 @@ def create_app(root: Path | None = None) -> Flask:
     app = Flask(__name__)
     app.config.update(SECRET_KEY=secrets.token_bytes(32), MAX_CONTENT_LENGTH=32768, SESSION_COOKIE_SAMESITE="Strict")
     app.jinja_env.globals.update(
-        active_states=ACTIVE, max_url_length=MAX_URL_LENGTH, is_youtube_url=is_youtube_url,
+        active_states=ACTIVE + STOPPING, cancellable_states=ACTIVE, max_url_length=MAX_URL_LENGTH, is_youtube_url=is_youtube_url,
         youtube_downloaders=YOUTUBE_DOWNLOADERS, downloader_labels=DOWNLOADER_LABELS,
         youtube_hosts=sorted(YOUTUBE_HOSTS),
         labels={"queued": "Queued", "listing": "Reading link", "processing": "In progress",
                 "downloading": "Downloading", "dubbing": "Dubbing", "done": "Ready",
-                "partial": "Partially ready", "failed": "Failed"},
+                "partial": "Partially ready", "failed": "Failed",
+                "cancelling": "Cancelling", "cancelled": "Cancelled", "deleting": "Deleting"},
     )
 
     @app.before_request
@@ -116,12 +117,30 @@ def create_app(root: Path | None = None) -> Flask:
         with database(root) as db:
             # Keep the ID reserved so in-flight workers and old output folders
             # cannot accidentally be associated with a newly submitted job.
-            db.execute("UPDATE jobs SET state = 'deleted' WHERE id = ?", (job_id,))
-            db.execute("""
-                UPDATE videos SET state = 'cancelled'
-                WHERE job_id = ? AND state IN ('queued', 'downloading', 'dubbing')
-            """, (job_id,))
+            changed = db.execute("""
+                UPDATE jobs SET state = 'deleting', error = NULL
+                WHERE id = ? AND state NOT IN ('deleted', 'deleting')
+            """, (job_id,)).rowcount
+            if changed:
+                cancel_remaining_videos(db, job_id)
         return redirect(url_for("index"), code=303)
+
+    @app.post("/jobs/<int:job_id>/cancel")
+    def cancel_job(job_id):
+        with database(root) as db:
+            changed = db.execute("""
+                UPDATE jobs SET state = 'cancelling', error = NULL
+                WHERE id = ? AND state IN ('queued', 'listing', 'processing')
+            """, (job_id,)).rowcount
+            if changed:
+                cancel_remaining_videos(db, job_id)
+        return redirect(url_for("index"), code=303)
+
+    def cancel_remaining_videos(db, job_id):
+        db.execute("""
+            UPDATE videos SET state = 'cancelled'
+            WHERE job_id = ? AND state IN ('queued', 'downloading', 'dubbing')
+        """, (job_id,))
 
     @app.get("/jobs/<int:job_id>/videos/<int:position>/<kind>")
     def artifact(job_id, position, kind):
@@ -130,7 +149,8 @@ def create_app(root: Path | None = None) -> Flask:
         with database(root) as db:
             video = db.execute("""
                 SELECT v.* FROM videos v JOIN jobs j ON j.id = v.job_id
-                WHERE v.job_id = ? AND v.position = ? AND v.state = 'done' AND j.state != 'deleted'
+                WHERE v.job_id = ? AND v.position = ? AND v.state = 'done'
+                    AND j.state NOT IN ('deleting', 'deleted')
             """, (job_id, position)).fetchone()
         path = output_directory(root, job_id, position) / FILES[kind]
         if not path.is_file():

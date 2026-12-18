@@ -10,6 +10,7 @@ import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Barrier, Event, Thread
 
 import pytest
@@ -334,7 +335,9 @@ def test_concurrent_workers_claim_distinct_videos(tmp_path, monkeypatch):
     assert not worker.process_next(tmp_path)
 
 
-def test_delete_job_removes_row_and_preserves_completed_files(tmp_path):
+def test_delete_job_removes_all_files_and_queue_row(tmp_path, monkeypatch):
+    outputs = tmp_path / "outputs"
+    monkeypatch.setenv("DUBBING_OUTPUTS", str(outputs))
     client, token = client_and_token(tmp_path)
     link = "https://youtu.be/abc12345_-A"
     client.post("/jobs", data={"url": link, "token": token})
@@ -346,18 +349,36 @@ def test_delete_job_removes_row_and_preserves_completed_files(tmp_path):
     folder = video_directory(tmp_path, 1, 1)
     folder.mkdir(parents=True)
     (folder / FILES["video"]).write_bytes(b"completed video")
+    (folder / "source.mp4").write_bytes(b"cached source")
+    output = outputs / "1" / "1"
+    output.mkdir(parents=True)
+    for name in FILES.values():
+        (output / name).write_bytes(b"exported output")
+    unrelated = outputs / "99" / "1"
+    unrelated.mkdir(parents=True)
+    (unrelated / FILES["video"]).write_bytes(b"keep")
     with database(tmp_path) as db:
         db.execute("UPDATE videos SET state = 'done'")
         db.execute("UPDATE jobs SET state = 'done'")
     assert client.post("/jobs/1/delete", data={"token": token}).location == "/"
+    assert b"Deleting" in client.get("/").data
+    assert client.get("/jobs/1/videos/1/video").status_code == 404
+    # The pending deletion survives a worker restart.
+    worker.recover_tasks(tmp_path)
+    worker.finalize_stopped_jobs(tmp_path, worker.pending_stops(tmp_path))
     assert b'Delete job #1' not in client.get("/").data
     assert client.get("/jobs/1").status_code == 404
     assert client.get("/jobs/1/videos/1/video").status_code == 404
-    assert (folder / FILES["video"]).read_bytes() == b"completed video"
+    assert not folder.parent.exists() and not output.parent.exists()
+    assert (unrelated / FILES["video"]).read_bytes() == b"keep"
+    with database(tmp_path) as db:
+        assert db.execute("SELECT COUNT(*) FROM videos WHERE job_id=1").fetchone()[0] == 0
+        assert db.execute("SELECT url FROM jobs WHERE id=1").fetchone()[0] == ""
     assert not worker.process_next(tmp_path)
     assert client.post("/jobs", data={"url": link, "token": token}).location == "/jobs/2"
     client.post("/jobs/2/delete", data={"token": token})
     assert not worker.process_next(tmp_path)
+    worker.finalize_stopped_jobs(tmp_path, worker.pending_stops(tmp_path))
     assert client.get("/jobs/2").status_code == 404
 
 
@@ -372,12 +393,40 @@ def test_delete_during_playlist_listing_does_not_restore_job(tmp_path, monkeypat
     monkeypatch.setattr(worker, "list_videos", list_and_delete)
     assert worker.process_next(tmp_path)
     assert not worker.process_next(tmp_path)
+    worker.finalize_stopped_jobs(tmp_path, worker.pending_stops(tmp_path))
     with database(tmp_path) as db:
         assert db.execute("SELECT state FROM jobs WHERE id=1").fetchone()[0] == "deleted"
         assert db.execute("SELECT COUNT(*) FROM videos").fetchone()[0] == 0
 
 
-def test_delete_cancels_running_worker_without_stopping_other_jobs(tmp_path, monkeypatch):
+def test_cancel_playlist_keeps_completed_outputs_and_stops_queued_videos(tmp_path, monkeypatch):
+    outputs = tmp_path / "outputs"
+    monkeypatch.setenv("DUBBING_OUTPUTS", str(outputs))
+    client, token = client_and_token(tmp_path)
+    client.post("/jobs", data={"url": "https://youtube.com/playlist?list=PLabc", "token": token})
+    monkeypatch.setattr(worker, "list_videos", lambda url: ("Course", [("aaaaaaaaaaa", "One"), ("bbbbbbbbbbb", "Two")]))
+    assert worker.process_next(tmp_path)
+    output = outputs / "1" / "1"
+    output.mkdir(parents=True)
+    (output / FILES["video"]).write_bytes(b"completed")
+    with database(tmp_path) as db:
+        db.execute("UPDATE videos SET state = 'done' WHERE position=1")
+    assert b"Cancel job #1" in client.get("/").data
+    assert client.post("/jobs/1/cancel").status_code == 403
+    client.post("/jobs/1/cancel", data={"token": token})
+    assert b"Cancelling" in client.get("/jobs/1").data
+    assert not worker.process_next(tmp_path)
+    worker.recover_tasks(tmp_path)
+    worker.finalize_stopped_jobs(tmp_path, worker.pending_stops(tmp_path))
+    assert b"Cancelled" in client.get("/jobs/1").data
+    assert b"Cancel job #1" not in client.get("/").data
+    assert client.get("/jobs/1/videos/1/video").data == b"completed"
+    with database(tmp_path) as db:
+        assert [row[0] for row in db.execute("SELECT state FROM videos ORDER BY position")] == ["done", "cancelled"]
+
+
+@pytest.mark.parametrize("action, terminal_state", [("cancel", "cancelled"), ("delete", "deleted")])
+def test_stops_running_worker_without_stopping_other_jobs(tmp_path, monkeypatch, action, terminal_state):
     started = {"/slow-one": Event(), "/slow-two": Event()}
     release = Event()
 
@@ -394,6 +443,8 @@ def test_delete_cancels_running_worker_without_stopping_other_jobs(tmp_path, mon
             release.wait(timeout=20)
 
     monkeypatch.setenv("no_proxy", "127.0.0.1")
+    outputs = tmp_path / "outputs"
+    monkeypatch.setenv("DUBBING_OUTPUTS", str(outputs))
     client, token = client_and_token(tmp_path)
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         thread = Thread(target=server.serve_forever, daemon=True)
@@ -410,22 +461,31 @@ def test_delete_cancels_running_worker_without_stopping_other_jobs(tmp_path, mon
             )
             try:
                 assert all(event.wait(timeout=10) for event in started.values())
-                client.post("/jobs/1/delete", data={"token": token})
+                output = outputs / "1" / "1"
+                output.mkdir(parents=True)
+                (output / FILES["video"]).write_bytes(b"existing file")
+                client.post(f"/jobs/1/{action}", data={"token": token})
                 response = client.post("/jobs", data={"url": origin + "/missing", "token": token})
                 assert response.location == "/jobs/3"
                 deadline = time.monotonic() + 10
                 while time.monotonic() < deadline:
                     with database(tmp_path) as db:
                         states = [row["state"] for row in db.execute("SELECT state FROM jobs ORDER BY id")]
-                    if states == ["deleted", "processing", "failed"]:
+                    if states == [terminal_state, "processing", "failed"]:
                         break
                     assert process.poll() is None, log_path.read_text()
                     time.sleep(0.1)
-                assert states == ["deleted", "processing", "failed"], log_path.read_text()
+                assert states == [terminal_state, "processing", "failed"], log_path.read_text()
                 assert "Cancelled job 1" in log_path.read_text()
-                assert client.get("/jobs/1").status_code == 404
-                with database(tmp_path) as db:
-                    assert db.execute("SELECT state FROM videos WHERE job_id=1").fetchone()[0] == "cancelled"
+                if action == "delete":
+                    assert client.get("/jobs/1").status_code == 404
+                    assert not output.parent.exists()
+                    assert not video_directory(tmp_path, 1, 1).parent.exists()
+                else:
+                    assert client.get("/jobs/1").status_code == 200
+                    with database(tmp_path) as db:
+                        assert db.execute("SELECT state FROM videos WHERE job_id=1").fetchone()[0] == "cancelled"
+                    assert not (video_directory(tmp_path, 1, 1) / "incoming").exists()
                 assert process.poll() is None
             finally:
                 release.set()
@@ -433,3 +493,69 @@ def test_delete_cancels_running_worker_without_stopping_other_jobs(tmp_path, mon
                 process.wait(timeout=10)
                 server.shutdown()
                 thread.join()
+
+
+def test_cancel_kills_worker_subprocess_group(tmp_path, monkeypatch, video_http_server):
+    import signal
+
+    # A stand-in for a long-running FFmpeg operation lets us verify that
+    # cancellation terminates the external process as well as the Python worker.
+    (tmp_path / "fixture.mp4").write_bytes(b"video")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    marker = tmp_path / "ffmpeg.pid"
+    ffmpeg = bin_dir / "ffmpeg"
+    ffmpeg.write_text(
+        f"#!{sys.executable}\n"
+        "import os, time\n"
+        "from pathlib import Path\n"
+        "marker = Path(os.environ['TEST_FFMPEG_PID'])\n"
+        "temporary = marker.with_suffix('.tmp')\n"
+        "temporary.write_text(str(os.getpid()))\n"
+        "temporary.replace(marker)\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    ffmpeg.chmod(0o755)
+    client, token = client_and_token(tmp_path)
+    client.post("/jobs", data={"url": video_http_server + "/media", "token": token})
+
+    def running(pid):
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        except FileNotFoundError:
+            return False
+
+    pid = None
+    log_path = tmp_path / "worker.log"
+    with log_path.open("w") as log:
+        process = subprocess.Popen(
+            [sys.executable, "-m", "dubbing_video.worker"],
+            env={**os.environ, "DUBBING_DATA": str(tmp_path), "WORKER_CONCURRENCY": "1",
+                 "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"], "TEST_FFMPEG_PID": str(marker)},
+            stdout=log, stderr=log,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while not marker.exists() and time.monotonic() < deadline:
+                assert process.poll() is None, log_path.read_text()
+                time.sleep(0.05)
+            assert marker.exists(), log_path.read_text()
+            pid = int(marker.read_text())
+            assert running(pid)
+            client.post("/jobs/1/cancel", data={"token": token})
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                with database(tmp_path) as db:
+                    state = db.execute("SELECT state FROM jobs WHERE id=1").fetchone()[0]
+                if state == "cancelled" and not running(pid):
+                    break
+                time.sleep(0.05)
+            assert state == "cancelled"
+            assert not running(pid), "FFmpeg continued running after job cancellation"
+            assert process.poll() is None
+        finally:
+            process.terminate()
+            process.wait(timeout=10)
+            if pid is not None and running(pid):
+                os.kill(pid, signal.SIGKILL)

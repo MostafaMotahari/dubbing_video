@@ -1,0 +1,16 @@
+<div class="job-actions">
+  {% if job.state in cancellable_states %}
+    <form method="post" action="{{ url_for('cancel_job', job_id=job.id) }}"
+          data-confirm="Cancel this job and stop its remaining work? Completed files will be kept.{% if job.downloader == 'vidkraken' %} VidKraken may finish a download already submitted to its service.{% endif %}">
+      <input type="hidden" name="token" value="{{ form_token }}">
+      <button class="cancel-job" id="cancel-job-{{ job.id }}" type="submit" aria-label="Cancel job #{{ job.id }}">Cancel</button>
+    </form>
+  {% endif %}
+  {% if job.state != 'deleting' %}
+    <form method="post" action="{{ url_for('delete_job', job_id=job.id) }}"
+          data-confirm="Permanently delete this job and all its output, download, and cache files? Any running work will be stopped.{% if job.downloader == 'vidkraken' and job.state in active_states %} VidKraken may finish an already submitted download on its service.{% endif %}">
+      <input type="hidden" name="token" value="{{ form_token }}">
+      <button class="delete-job" id="delete-job-{{ job.id }}" type="submit" aria-label="Delete job #{{ job.id }}">Delete</button>
+    </form>
+  {% endif %}
+</div>

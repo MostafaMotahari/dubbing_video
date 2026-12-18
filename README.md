@@ -58,7 +58,7 @@ The persistent SQLite queue manages individual videos across submitted jobs. By 
 
 The job page updates automatically and offers the MP4, SRT, and lecture notes as each video finishes. You can close the browser while it runs. A failed video leaves the rest of the playlist running. Select **Retry failed videos** to queue the unfinished entries again.
 
-Use **Delete** on a queue row to remove the entire job and cancel its queued or running videos. Previously saved files remain available in the host's `outputs/` folder.
+Use **Cancel** on an active job to stop its downloads, dubbing processes, and remaining queued videos. The job stays in the queue with its completed results available. Use **Delete** to stop any remaining work and permanently remove the job's output directory, downloaded source files, and processing cache. A job displays `Cancelling` or `Deleting` until the worker has finished the requested operation. Pending operations resume after a server restart.
 
 Only nginx publishes a host port. It listens on port 8080 inside its container and defaults to port 8080 on the server, leaving server ports 80 and 443 available for existing services. HTTP Basic authentication covers the form, job pages, and file downloads. The default address is loopback. For remote access, use an SSH tunnel or an HTTPS reverse proxy. Set `WEB_BIND_ADDRESS` to a specific server IP if a reverse proxy on another machine needs to reach nginx. Set `WEB_PORT` in `.env` to choose another host port. [nginx HTTP Basic authentication](https://nginx.org/en/docs/http/ngx_http_auth_basic_module.html)
 

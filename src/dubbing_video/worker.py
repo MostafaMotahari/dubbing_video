@@ -18,7 +18,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from dubbing_video.config import DubbingConfig
 from dubbing_video.jobs import (
-    FILES, VIDEO_ID, SourceError, data_directory, database, direct_title, initialize, is_youtube_url,
+    FILES, STOPPED, STOPPING, VIDEO_ID, SourceError, data_directory, database, direct_title, initialize, is_youtube_url,
     output_directory, source_url, video_directory,
 )
 from dubbing_video.media import probe_video
@@ -275,7 +275,7 @@ def recover_tasks(root: Path) -> None:
         db.execute("UPDATE jobs SET state = 'queued' WHERE state = 'listing'")
         db.execute("""
             UPDATE videos SET state = 'cancelled' WHERE state IN ('queued', 'downloading', 'dubbing')
-                AND job_id IN (SELECT id FROM jobs WHERE state = 'deleted')
+                AND job_id IN (SELECT id FROM jobs WHERE state IN ('cancelling', 'cancelled', 'deleting', 'deleted'))
         """)
         db.execute("UPDATE videos SET state = 'queued' WHERE state IN ('downloading', 'dubbing')")
         for job in db.execute("SELECT id FROM jobs WHERE state = 'processing'").fetchall():
@@ -285,7 +285,10 @@ def recover_tasks(root: Path) -> None:
 def migrate_outputs(root: Path) -> None:
     """Copy existing completed artifacts into the host output folder on upgrade."""
     with database(root) as db:
-        completed = db.execute("SELECT job_id, position FROM videos WHERE state = 'done'").fetchall()
+        completed = db.execute("""
+            SELECT v.job_id, v.position FROM videos v JOIN jobs j ON j.id = v.job_id
+            WHERE v.state = 'done' AND j.state != 'deleting'
+        """).fetchall()
     for video in completed:
         key = (video["job_id"], video["position"])
         source = video_directory(root, *key)
@@ -302,14 +305,64 @@ def migrate_outputs(root: Path) -> None:
                 temporary.replace(new)
 
 
-def job_deleted(root: Path, job_id: int) -> bool:
+def job_stopped(root: Path, job_id: int) -> bool:
     with database(root) as db:
-        return db.execute("SELECT state FROM jobs WHERE id = ?", (job_id,)).fetchone()["state"] == "deleted"
+        return db.execute("SELECT state FROM jobs WHERE id = ?", (job_id,)).fetchone()["state"] in STOPPING + STOPPED
+
+
+def pending_stops(root: Path) -> set[int]:
+    with database(root) as db:
+        return {row["id"] for row in db.execute("SELECT id FROM jobs WHERE state IN ('cancelling', 'deleting')")}
+
+
+def delete_job_files(root: Path, job_id: int) -> None:
+    """Remove both the worker's job directory and its exported output directory."""
+    paths = {
+        video_directory(root, job_id, 1).parent,
+        output_directory(root, job_id, 1).parent,
+    }
+    for path in paths:
+        if path.is_symlink():
+            path.unlink()
+        elif path.exists():
+            shutil.rmtree(path)
+
+
+def finalize_stopped_jobs(root: Path, stopped_jobs: set[int]) -> None:
+    """Finish cancellation/deletion only after all affected workers have stopped."""
+    for job_id in stopped_jobs:
+        with database(root) as db:
+            state = db.execute("SELECT state FROM jobs WHERE id = ?", (job_id,)).fetchone()["state"]
+        if state == "cancelling":
+            with database(root) as db:
+                cancelled_videos = db.execute(
+                    "SELECT position FROM videos WHERE job_id = ? AND state = 'cancelled'", (job_id,)
+                ).fetchall()
+            for video in cancelled_videos:
+                cleanup_video(root, job_id, video["position"])
+            with database(root) as db:
+                db.execute("UPDATE jobs SET state = 'cancelled', error = NULL WHERE id = ? AND state = 'cancelling'",
+                           (job_id,))
+        elif state == "deleting":
+            try:
+                delete_job_files(root, job_id)
+            except OSError as exc:
+                log.warning("Could not delete files for job %s", job_id, exc_info=True)
+                with database(root) as db:
+                    db.execute("UPDATE jobs SET error = ? WHERE id = ? AND state = 'deleting'",
+                               (f"Could not delete job files: {exc.strerror or type(exc).__name__}. Retrying.", job_id))
+                continue
+            with database(root) as db:
+                db.execute("DELETE FROM videos WHERE job_id = ?", (job_id,))
+                db.execute("""
+                    UPDATE jobs SET state = 'deleted', url = '', title = '', error = NULL
+                    WHERE id = ? AND state = 'deleting'
+                """, (job_id,))
 
 
 def process_task(root: Path, job, video) -> None:
     job_id = job["id"]
-    if job_deleted(root, job_id):
+    if job_stopped(root, job_id):
         return
     if video is None:
         try:
@@ -344,14 +397,12 @@ def process_next(root: Path, active_task=None) -> bool:
         return False
     job, video = task
     if active_task is not None:
-        with active_task.get_lock():
-            active_task[:] = (job["id"], video["position"] if video is not None else 0)
+        active_task.value = job["id"]
     try:
         process_task(root, job, video)
     finally:
         if active_task is not None:
-            with active_task.get_lock():
-                active_task[:] = (0, 0)
+            active_task.value = 0
     return True
 
 
@@ -369,7 +420,7 @@ def supervise(root: Path, concurrency: int) -> None:
     processes = []
 
     def start_worker(number):
-        active_task = ctx.Array("q", [0, 0])
+        active_task = ctx.Value("q", 0)
         process = ctx.Process(target=run_worker, args=(root, active_task), name=f"video-worker-{number + 1}")
         process.start()
         return process, active_task
@@ -378,15 +429,22 @@ def supervise(root: Path, concurrency: int) -> None:
         for number in range(concurrency):
             processes.append(start_worker(number))
         while True:
+            # A snapshot taken before inspecting workers prevents a newly
+            # requested deletion from removing files before its worker stops.
+            stops = pending_stops(root)
+            all_checked = True
             for number, (process, active_task) in enumerate(processes):
                 if process.exitcode is not None:
                     raise RuntimeError(f"{process.name} exited with code {process.exitcode}")
+                if not stops:
+                    continue
                 lock = active_task.get_lock()
                 if not lock.acquire(timeout=0.1):
+                    all_checked = False
                     continue
                 try:
-                    job_id, position = active_task[:]
-                    cancelled = bool(job_id and job_deleted(root, job_id))
+                    job_id = active_task.value
+                    cancelled = job_id in stops
                     if cancelled:
                         # Holding the reservation lock prevents the worker from
                         # switching to a different task between checking and killing.
@@ -395,10 +453,10 @@ def supervise(root: Path, concurrency: int) -> None:
                     lock.release()
                 if cancelled:
                     process.join()
-                    if position:
-                        cleanup_video(root, job_id, position)
                     log.info("Cancelled job %s in %s", job_id, process.name)
                     processes[number] = start_worker(number)
+            if all_checked:
+                finalize_stopped_jobs(root, stops)
             time.sleep(1)
     finally:
         for process, _ in processes:
@@ -424,6 +482,7 @@ def main() -> None:
     with (root / "worker.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         recover_tasks(root)
+        finalize_stopped_jobs(root, pending_stops(root))
         migrate_outputs(root)
         log.info("Starting %s concurrent video workers", concurrency)
         supervise(root, concurrency)

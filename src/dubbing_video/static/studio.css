@@ -44,16 +44,20 @@ h2 { font-size: 1.3rem; letter-spacing: -.035em; }
 .item-title { color: var(--ink); }
 .job-row > div:first-child { min-width: 0; }
 .row-actions { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
-.delete-job { padding: 5px 10px; border: 1px solid #e0b9ac; background: transparent; color: #843f25; font-size: .78rem; }
+.job-actions { display: flex; align-items: center; gap: 6px; }
+.delete-job, .cancel-job { padding: 5px 10px; border: 1px solid #e0b9ac; background: transparent; color: #843f25; font-size: .78rem; }
 .delete-job:hover { background: #f5e5da; }
+.cancel-job { color: var(--muted); border-color: var(--line); }
+.cancel-job:hover { background: #e7eae3; }
 .meta, .position { font-size: .85rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 .status { flex: none; padding: 3px 9px; border-radius: 5px; background: #e7eae3; color: #42554e; font-size: .78rem; font-weight: 650; }
 .done { background: #dcefdc; color: #21633b; }
 .listing, .processing, .downloading, .dubbing { color: #1d546c; background: #e0edf2; }
-.failed, .partial { color: #843f25; background: #f5e5da; }
+.failed, .partial, .cancelling, .deleting { color: #843f25; background: #f5e5da; }
 .back, .source { display: inline-block; font-size: .9rem; }
 .back { margin-bottom: 30px; }
-.job-heading { justify-content: flex-start; margin-bottom: 8px; }
+.job-heading { justify-content: flex-start; flex-wrap: wrap; margin-bottom: 8px; }
+.job-heading .job-actions { margin-left: auto; }
 .job-title { font-size: clamp(2.2rem, 5vw, 3.4rem); margin-bottom: 12px; }
 .source { margin-bottom: 16px; }
 progress { display: block; width: 100%; height: 5px; accent-color: var(--green); margin: 0 0 14px; }
