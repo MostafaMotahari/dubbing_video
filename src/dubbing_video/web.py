@@ -1,0 +1,114 @@
+"""Web entry point for submitting links and retrieving finished dubs."""
+
+import secrets
+from pathlib import Path
+
+from flask import Flask, abort, redirect, render_template, request, send_file, session, url_for
+from waitress import serve
+from werkzeug.utils import secure_filename
+
+from dubbing_video.jobs import ACTIVE, FILES, data_directory, database, initialize, video_directory, youtube_url
+
+
+def create_app(root: Path | None = None) -> Flask:
+    root = root if root is not None else data_directory()
+    initialize(root)
+    app = Flask(__name__)
+    app.config.update(SECRET_KEY=secrets.token_bytes(32), MAX_CONTENT_LENGTH=8192, SESSION_COOKIE_SAMESITE="Strict")
+    app.jinja_env.globals.update(
+        active_states=ACTIVE,
+        labels={"queued": "Queued", "listing": "Reading link", "processing": "In progress",
+                "downloading": "Downloading", "dubbing": "Dubbing", "done": "Ready",
+                "partial": "Partially ready", "failed": "Failed"},
+    )
+
+    @app.before_request
+    def check_form():
+        if request.method == "POST":
+            token = session.get("form_token")
+            if not token or not secrets.compare_digest(token.encode(), request.form.get("token", "").encode()):
+                abort(403, "Refresh the page and submit the form again.")
+
+    @app.context_processor
+    def form_context():
+        if "form_token" not in session:
+            session["form_token"] = secrets.token_hex(24)
+        return {"form_token": session["form_token"]}
+
+    def dashboard(error=None, value=""):
+        with database(root) as db:
+            jobs = db.execute("""
+                SELECT j.*, COUNT(v.position) AS total, COUNT(CASE WHEN v.state = 'done' THEN 1 END) AS done
+                FROM jobs j LEFT JOIN videos v ON j.id = v.job_id
+                GROUP BY j.id ORDER BY j.id DESC
+            """).fetchall()
+        return render_template("index.html", jobs=jobs, error=error, value=value)
+
+    @app.get("/")
+    def index():
+        return dashboard()
+
+    @app.get("/health")
+    def health():
+        return "", 204
+
+    @app.post("/jobs")
+    def submit():
+        value = request.form.get("url", "")
+        try:
+            url = youtube_url(value)
+        except ValueError as exc:
+            return dashboard(str(exc), value), 400
+        title = "YouTube playlist" if "/playlist?" in url else "YouTube video"
+        with database(root) as db:
+            # A double submission must not start two paid runs for the same link.
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute("""
+                SELECT id FROM jobs WHERE url = ? AND state IN ('queued', 'listing', 'processing')
+            """, (url,)).fetchone()
+            if existing:
+                job_id = existing["id"]
+            else:
+                job_id = db.execute("INSERT INTO jobs (url, title) VALUES (?, ?)", (url, title)).lastrowid
+        return redirect(url_for("detail", job_id=job_id), code=303)
+
+    @app.get("/jobs/<int:job_id>")
+    def detail(job_id):
+        with database(root) as db:
+            job = db.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if job is None:
+                abort(404)
+            videos = db.execute("SELECT * FROM videos WHERE job_id = ? ORDER BY position", (job_id,)).fetchall()
+        return render_template("job.html", job=job, videos=videos)
+
+    @app.post("/jobs/<int:job_id>/retry")
+    def retry(job_id):
+        with database(root) as db:
+            changed = db.execute("""
+                UPDATE jobs SET state = 'queued', error = NULL
+                WHERE id = ? AND state IN ('failed', 'partial')
+            """, (job_id,)).rowcount
+            if changed:
+                db.execute("UPDATE videos SET state = 'queued', error = NULL WHERE job_id = ? AND state = 'failed'",
+                           (job_id,))
+        return redirect(url_for("detail", job_id=job_id), code=303)
+
+    @app.get("/jobs/<int:job_id>/videos/<int:position>/<kind>")
+    def artifact(job_id, position, kind):
+        if kind not in FILES:
+            abort(404)
+        with database(root) as db:
+            video = db.execute("""
+                SELECT * FROM videos WHERE job_id = ? AND position = ? AND state = 'done'
+            """, (job_id, position)).fetchone()
+        path = video_directory(root, job_id, position) / FILES[kind]
+        if video is None or not path.is_file():
+            abort(404)
+        stem = secure_filename(video["title"])[:120] or video["youtube_id"]
+        return send_file(path, as_attachment=True, download_name=stem + FILES[kind].removeprefix("lecture"))
+
+    return app
+
+
+if __name__ == "__main__":
+    serve(create_app(), host="0.0.0.0", port=8000, max_request_body_size=8192)

@@ -15,6 +15,9 @@ dependencies = [
     "tqdm>=4.66.0",
 ]
 
+[project.optional-dependencies]
+web = ["flask>=3.1", "waitress>=3.0.2", "yt-dlp[default]>=2026.3.17"]
+
 [project.scripts]
 dubbing-video = "dubbing_video:main"
 

@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block content %}
+  <h1>Dub a lecture<span>.</span></h1>
+  <p class="intro">Turn a YouTube video or playlist into Persian audio, subtitles, and lecture notes.</p>
+  <form class="composer" method="post" action="{{ url_for('submit') }}">
+    <input type="hidden" name="token" value="{{ form_token }}">
+    <label for="url">YouTube link</label>
+    <div class="input-row">
+      <input id="url" name="url" type="text" inputmode="url" autocomplete="url" spellcheck="false"
+             maxlength="2048" required placeholder="Paste a video or playlist link" value="{{ value }}"
+             {% if error %}aria-invalid="true" aria-describedby="url-error"{% endif %}>
+      <button type="submit">Start dubbing <span aria-hidden="true">→</span></button>
+    </div>
+    {% if error %}<p class="error" role="alert" id="url-error">{{ error }}</p>{% endif %}
+  </form>
+  <section id="activity" data-refresh="{{ url_for('index') }}" aria-label="Dubbing queue">
+    <div class="section-heading"><h2>Dubbing queue</h2></div>
+    {% if jobs %}
+      <ul class="rows">
+        {% for job in jobs %}<li class="job-row">
+          <div><a class="item-title" href="{{ url_for('detail', job_id=job.id) }}">{{ job.title }}</a>
+            <p class="meta">Job #{{ job.id }}{% if job.total %} · {{ job.done }} of {{ job.total }} ready{% endif %}</p>
+          </div>
+          <span class="status {{ job.state }}">{{ labels[job.state] }}</span>
+        </li>{% endfor %}
+      </ul>
+    {% else %}
+      <p class="empty">Your submitted videos and playlists will appear here.</p>
+    {% endif %}
+  </section>
+{% endblock %}

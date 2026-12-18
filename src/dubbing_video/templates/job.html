@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}Job #{{ job.id }} · Persian Dubbing Studio{% endblock %}
+{% block content %}
+  <a class="back" href="{{ url_for('index') }}">← All jobs</a>
+  <section id="activity" {% if job.state in active_states %}data-refresh="{{ url_for('detail', job_id=job.id) }}"{% endif %}>
+    <div class="job-heading"><span class="meta">Job #{{ job.id }}</span>
+      <span class="status {{ job.state }}">{{ labels[job.state] }}</span></div>
+    <h1 class="job-title">{{ job.title }}</h1>
+    <a class="source" href="{{ job.url }}" target="_blank" rel="noreferrer">View source on YouTube ↗</a>
+    {% if job.error %}<p class="error" role="alert">{{ job.error }}</p>{% endif %}
+    {% if videos %}
+      {% set done = videos|selectattr('state', 'equalto', 'done')|list|length %}
+      <div class="section-heading"><h2>Videos</h2><span class="meta">{{ done }} of {{ videos|length }} ready</span></div>
+      <progress max="{{ videos|length }}" value="{{ done }}" aria-label="Videos ready"></progress>
+      <ol class="rows">
+        {% for video in videos %}
+          <li><div class="video-row"><span class="position">{{ video.position }}</span>
+            <div class="video-info"><strong>{{ video.title }}</strong>
+              {% if video.error %}<p class="error">{{ video.error }}</p>{% endif %}
+              {% if video.state == 'done' %}
+                <div class="downloads">
+                  {% for kind, label in [('video', 'Dubbed MP4'), ('subtitles', 'Subtitles'), ('notes', 'Notes')] %}
+                    <a href="{{ url_for('artifact', job_id=job.id, position=video.position, kind=kind) }}">{{ label }}</a>
+                  {% endfor %}
+                </div>
+              {% endif %}
+            </div><span class="status {{ video.state }}">{{ labels[video.state] }}</span>
+          </div></li>
+        {% endfor %}
+      </ol>
+    {% elif job.state in active_states %}
+      <p class="empty">Waiting for the video list. This page updates automatically.</p>
+    {% endif %}
+    {% if job.state in ('failed', 'partial') %}
+      <form class="retry" method="post" action="{{ url_for('retry', job_id=job.id) }}">
+        <input type="hidden" name="token" value="{{ form_token }}">
+        <button type="submit">{{ 'Retry failed videos' if videos else 'Retry job' }}</button>
+      </form>
+    {% endif %}
+  </section>
+{% endblock %}

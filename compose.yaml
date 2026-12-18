@@ -1,0 +1,51 @@
+services:
+  app:
+    image: ${COMPOSE_PROJECT_NAME:-dubbing-video}-app:local
+    build: .
+    pull_policy: never
+    restart: unless-stopped
+    volumes:
+      - dubbing-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+  worker:
+    image: ${COMPOSE_PROJECT_NAME:-dubbing-video}-app:local
+    pull_policy: never
+    command: ["python", "-m", "dubbing_video.worker"]
+    init: true
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      GEMINI_API_KEY: ${GEMINI_API_KEY:?Set GEMINI_API_KEY in .env}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
+    volumes:
+      - dubbing-data:/data
+
+  nginx:
+    build: deploy/nginx
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+        restart: true
+    ports:
+      - "${WEB_BIND_ADDRESS:-127.0.0.1}:${WEB_PORT:-8080}:8080"
+    environment:
+      WEB_USER: ${WEB_USER:-admin}
+      WEB_PASSWORD: ${WEB_PASSWORD:?Set WEB_PASSWORD in .env}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -S --spider -T 3 http://127.0.0.1:8080/ 2>&1 | grep -q '401 Unauthorized'"]
+      interval: 10s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+
+volumes:
+  dubbing-data:

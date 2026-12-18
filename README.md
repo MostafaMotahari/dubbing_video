@@ -27,6 +27,48 @@ University lectures are packed with equations, slides, diagrams, and domain term
 - **`ffmpeg`** and **`ffprobe`** available on `PATH`
 - A **`GEMINI_API_KEY`** (set via environment variable or `.env`)
 
+### Deploy the YouTube web interface on a server
+
+The server needs Docker Engine, the Compose plugin, and a Gemini API key. Compose builds and starts the web app, the download and dubbing worker, and nginx. Create the settings file in the repository on the server.
+
+```bash
+cp -n .env.example .env
+chmod 600 .env
+```
+
+Set `GEMINI_API_KEY` and `WEB_PASSWORD` in `.env`. The login name defaults to `admin`. Change `WEB_USER` to choose another. Single-quote passwords containing dollar signs or spaces, then start the stack.
+
+```bash
+docker compose up -d --build --wait
+```
+
+On a Linux host that reaches YouTube through a local HTTP proxy, add `COMPOSE_FILE=compose.yaml:compose.proxy.yaml` to `.env` before starting the stack. The worker can then reach the host's loopback proxy and inherits `HTTP_PROXY` and `HTTPS_PROXY` from your shell or `.env`. For example, if your proxy listens on port 10808, set both to `http://127.0.0.1:10808`.
+
+Open [Dubbing Studio](http://127.0.0.1:8080), sign in, paste a YouTube link, and select **Start dubbing**. A watch, Shorts, or share link submits one video, including when it contains a playlist parameter. To submit the whole playlist, use its `youtube.com/playlist?list=…` link.
+
+The worker downloads each video with yt-dlp and runs the project's default Persian Live pipeline. The image includes FFmpeg, ffprobe, Deno, and the matching yt-dlp JavaScript scripts. [yt-dlp](https://github.com/yt-dlp/yt-dlp) · [yt-dlp runtime requirements](https://github.com/yt-dlp/yt-dlp/wiki/EJS) · [FFmpeg binaries](https://github.com/wader/static-ffmpeg)
+
+The persistent SQLite queue manages individual videos across submitted jobs. By default, two isolated worker processes run concurrently, including videos from the same playlist. Set `WORKER_CONCURRENCY` in `.env` to adjust the number according to server capacity and Gemini API limits. Playlists are displayed in their original order.
+
+The job page updates automatically and offers the MP4, SRT, and lecture notes as each video finishes. You can close the browser while it runs. A failed video leaves the rest of the playlist running. Select **Retry failed videos** to queue the unfinished entries again.
+
+Only nginx publishes a host port. It listens on port 8080 inside its container and defaults to port 8080 on the server, leaving server ports 80 and 443 available for existing services. HTTP Basic authentication covers the form, job pages, and file downloads. The default address is loopback. For remote access, use an SSH tunnel or an HTTPS reverse proxy. Set `WEB_BIND_ADDRESS` to a specific server IP if a reverse proxy on another machine needs to reach nginx. Set `WEB_PORT` in `.env` to choose another host port. [nginx HTTP Basic authentication](https://nginx.org/en/docs/http/ngx_http_auth_basic_module.html)
+
+For SSH access, run this from your computer and open `http://127.0.0.1:8080` in your browser.
+
+```bash
+ssh -N -L 8080:127.0.0.1:8080 user@server
+```
+
+Jobs and results live in the `dubbing-data` Docker volume. Queue reservations are atomic, so concurrent workers claim different videos. After a restart the worker skips finished videos and requeues interrupted tasks. Completed videos retain their outputs and release temporary media. The first command below shows worker errors. The second stops the services and preserves the results.
+
+```bash
+docker compose logs --tail=100 worker
+docker compose down
+```
+
+To run the web integration tests locally, use `uv sync --extra web` followed by `uv run --extra web pytest`.
+
 ### Installation
 
 #### Using `pip` (standard `venv`)
@@ -144,6 +186,10 @@ pytest -v
 - **Python 3.12** یا جدیدتر
 - نصب بودن **`ffmpeg`** و **`ffprobe`** در سیستم (`PATH`)
 - کلید API جمینای (**`GEMINI_API_KEY`**) در متغیر محیطی یا فایل `.env`
+
+### رابط وب برای یوتیوب با Docker
+
+فایل `.env.example` را در `.env` کپی کنید و مقدار `GEMINI_API_KEY` و `WEB_PASSWORD` را وارد کنید. با اجرای `docker compose up -d --build --wait`، [رابط وب](http://127.0.0.1:8080) در دسترس است. نام کاربری پیش‌فرض `admin` است. لینک ویدیو یا صفحهٔ فهرست پخش یوتیوب را وارد کنید. با پایان دوبلهٔ هر ویدیو، فایل MP4، زیرنویس و جزوهٔ آن برای دانلود آماده می‌شوند.
 
 ### نصب
 
